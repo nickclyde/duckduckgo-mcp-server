@@ -352,6 +352,18 @@ def _curl_cffi_available() -> bool:
     return True
 
 
+class SearchBlockedError(Exception):
+    """Raised when DuckDuckGo returns a bot-detection block or anomaly challenge."""
+
+    def __init__(self, status_code: int, backend: str):
+        self.status_code = status_code
+        self.backend = backend
+        super().__init__(
+            f"DuckDuckGo blocked or challenged the search request "
+            f"(HTTP {status_code}, backend={backend})"
+        )
+
+
 class DuckDuckGoSearcher:
     BASE_URL = "https://html.duckduckgo.com/html"
     HEADERS = {
@@ -446,6 +458,33 @@ class DuckDuckGoSearcher:
 
         return "\n".join(output)
 
+    def format_blocked_error(self, error: SearchBlockedError) -> str:
+        """Format a DuckDuckGo block/challenge error in a natural language style for LLMs."""
+        if error.status_code == 200:
+            detail = "returned an empty response (HTTP 200)"
+        else:
+            detail = f"blocked or challenged the search request (HTTP {error.status_code})"
+        message = (
+            f"DuckDuckGo {detail} using the {error.backend} backend. "
+            "This is typically a temporary bot-detection challenge rather than "
+            "a query with no matches. Please try again in a few minutes."
+        )
+        if error.backend == "httpx":
+            if not _curl_cffi_available():
+                message += (
+                    " DuckDuckGo may be blocking this server's TLS fingerprint; "
+                    "installing the optional browser backend "
+                    "(pip install 'duckduckgo-mcp-server[browser]') enables Chrome "
+                    "TLS impersonation, which typically resolves it."
+                )
+            elif self.backend == "httpx":
+                message += (
+                    " The browser backend (curl_cffi) is already installed; "
+                    "switching --search-backend (or DDG_SEARCH_BACKEND) from "
+                    "'httpx' to 'auto' or 'curl' enables Chrome TLS impersonation."
+                )
+        return message
+
     def _display_url(self, url: str) -> str:
         """Replace an over-long URL with a ref:// token (see LinkRegistry)."""
         if not self.ref_url_threshold or len(url) <= self.ref_url_threshold:
@@ -534,6 +573,9 @@ class DuckDuckGoSearcher:
             await ctx.info(f"Successfully found {len(results)} results")
             return results
 
+        except SearchBlockedError as e:
+            await ctx.error(str(e))
+            raise
         except httpx.TimeoutException:
             await ctx.error("Search request timed out")
             return []
@@ -556,7 +598,15 @@ class DuckDuckGoSearcher:
             return await self._request_curl(data)
 
         if self.backend == "httpx":
-            _status, html = await self._request_httpx(data)
+            try:
+                status, html = await self._request_httpx(data)
+            except httpx.HTTPStatusError as e:
+                status = e.response.status_code if e.response is not None else None
+                if status == 403:
+                    raise SearchBlockedError(403, backend="httpx") from e
+                raise
+            if _is_search_block(status, html):
+                raise SearchBlockedError(status, backend="httpx")
             return html
 
         # auto: httpx first, fall back to curl on a block signal.
@@ -566,7 +616,11 @@ class DuckDuckGoSearcher:
             status = e.response.status_code if e.response is not None else None
             if status == 403:
                 await ctx.info("DuckDuckGo returned HTTP 403 to httpx; retrying with curl backend")
-                return await self._request_curl(data)
+                try:
+                    return await self._request_curl(data)
+                except RuntimeError as curl_err:
+                    await ctx.error(str(curl_err))
+                    raise SearchBlockedError(403, backend="httpx") from curl_err
             raise
         except httpx.ConnectError as e:
             # A rejected/reset TLS handshake surfaces as a ConnectError (not an
@@ -582,7 +636,11 @@ class DuckDuckGoSearcher:
             await ctx.info(
                 f"DuckDuckGo returned a block signal (HTTP {status}) to httpx; retrying with curl backend"
             )
-            return await self._request_curl(data)
+            try:
+                return await self._request_curl(data)
+            except RuntimeError as curl_err:
+                await ctx.error(str(curl_err))
+                raise SearchBlockedError(status, backend="httpx") from curl_err
 
         return html
 
@@ -620,8 +678,12 @@ class DuckDuckGoSearcher:
             if getattr(response, "status_code", None) == 429:
                 await _sleep_retry_after(getattr(response, "headers", None))
                 response = await client.post(self.BASE_URL, data=data, timeout=30.0)
+            status = getattr(response, "status_code", None)
+            html = getattr(response, "text", "")
+            if isinstance(status, int) and _is_search_block(status, html):
+                raise SearchBlockedError(status, backend="curl")
             response.raise_for_status()
-            return response.text
+            return html
 
 
 # Cloudflare / bot-filter challenge signals that appear in response bodies even
@@ -1333,6 +1395,8 @@ async def search(query: str, ctx: Context, max_results: int = 10, region: str = 
     try:
         results = await searcher.search(query, ctx, max_results, region)
         return searcher.format_results_for_llm(results)
+    except SearchBlockedError as e:
+        return searcher.format_blocked_error(e)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"An error occurred while searching: {str(e)}"
