@@ -4,6 +4,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import AsyncMock, patch, MagicMock
@@ -22,6 +23,7 @@ from duckduckgo_mcp_server.server import (
     TTLCache,
     DuckDuckGoSearcher,
     SafeSearchMode,
+    SearchBlockedError,
     SearchResult,
     SUPPORTED_FETCH_BACKENDS,
     SUPPORTED_RATE_STRATEGIES,
@@ -715,7 +717,7 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
         self.assertIn("pip install 'duckduckgo-mcp-server[browser]'", message)
 
     def test_httpx_backend_does_not_fall_back_on_202(self):
-        """Explicit httpx backend keeps legacy behavior: 202 → 0 results, no curl."""
+        """Explicit httpx backend detects 202 block without falling back to curl."""
         searcher = DuckDuckGoSearcher(backend="httpx")
         called = {"curl": 0}
 
@@ -728,10 +730,12 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
 
         with patch.object(searcher, "_request_httpx", side_effect=fake_httpx), \
              patch.object(searcher, "_request_curl", side_effect=fake_curl):
-            results = asyncio.run(searcher.search("q", DummyCtx()))
+            with self.assertRaises(SearchBlockedError) as cm:
+                asyncio.run(searcher.search("q", DummyCtx()))
 
         self.assertEqual(called["curl"], 0)
-        self.assertEqual(results, [])
+        self.assertEqual(cm.exception.status_code, 202)
+        self.assertEqual(cm.exception.backend, "httpx")
 
     def test_curl_backend_missing_dependency_returns_empty(self):
         """curl backend with curl_cffi absent → empty results (hint logged), no crash."""
@@ -739,6 +743,121 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
         with patch.dict(sys.modules, {"curl_cffi": None, "curl_cffi.requests": None}):
             results = asyncio.run(searcher.search("q", DummyCtx()))
         self.assertEqual(results, [])
+
+    @staticmethod
+    def _fake_curl_modules(status_code, html):
+        mock_resp = MagicMock()
+        mock_resp.status_code = status_code
+        mock_resp.text = html
+        mock_resp.raise_for_status = MagicMock()
+
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        fake_requests = types.SimpleNamespace(
+            AsyncSession=MagicMock(return_value=mock_client)
+        )
+        fake_pkg = types.SimpleNamespace(requests=fake_requests)
+        return {"curl_cffi": fake_pkg, "curl_cffi.requests": fake_requests}
+
+    def test_curl_backend_raises_search_blocked_on_202(self):
+        """An HTTP 202 anomaly page on curl must raise SearchBlockedError (issue #78)."""
+        searcher = DuckDuckGoSearcher(backend="curl")
+        anomaly_html = (
+            "<html><head><title>DuckDuckGo</title></head>"
+            "<body><div class='anomaly-modal'>challenge</div></body></html>"
+        )
+        with patch.dict(sys.modules, self._fake_curl_modules(202, anomaly_html)):
+            with self.assertRaises(SearchBlockedError) as cm:
+                asyncio.run(searcher.search("terraform aws provider", DummyCtx()))
+
+        self.assertEqual(cm.exception.status_code, 202)
+        self.assertEqual(cm.exception.backend, "curl")
+
+    def test_curl_backend_raises_search_blocked_on_empty_200(self):
+        searcher = DuckDuckGoSearcher(backend="curl")
+        with patch.dict(sys.modules, self._fake_curl_modules(200, "   ")):
+            with self.assertRaises(SearchBlockedError) as cm:
+                asyncio.run(searcher.search("q", DummyCtx()))
+
+        self.assertEqual(cm.exception.status_code, 200)
+        self.assertEqual(cm.exception.backend, "curl")
+
+    def test_curl_backend_returns_normal_results_on_200(self):
+        searcher = DuckDuckGoSearcher(backend="curl")
+        html = _make_ddg_html([
+            {"title": "Curl OK", "href": "https://ok.example.com", "snippet": "Works"},
+        ])
+        with patch.dict(sys.modules, self._fake_curl_modules(200, html)):
+            results = asyncio.run(searcher.search("q", DummyCtx()))
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].title, "Curl OK")
+        self.assertEqual(results[0].link, "https://ok.example.com")
+
+    def test_auto_raises_search_blocked_when_curl_fallback_also_202(self):
+        """Under auto, when both httpx and the curl fallback get HTTP 202, report curl block."""
+        searcher = DuckDuckGoSearcher(backend="auto")
+
+        async def fake_httpx(data):
+            return 202, "<html><body>httpx block</body></html>"
+
+        with patch.object(searcher, "_request_httpx", side_effect=fake_httpx), \
+             patch.dict(sys.modules, self._fake_curl_modules(202, "<html>anomaly</html>")):
+            with self.assertRaises(SearchBlockedError) as cm:
+                asyncio.run(searcher.search("q", DummyCtx()))
+
+        self.assertEqual(cm.exception.status_code, 202)
+        self.assertEqual(cm.exception.backend, "curl")
+
+    def test_auto_raises_search_blocked_with_httpx_when_curl_missing_on_202(self):
+        """Under auto with curl_cffi absent, an httpx 202 raises SearchBlockedError(202, 'httpx')."""
+        searcher = DuckDuckGoSearcher(backend="auto")
+
+        async def fake_httpx(data):
+            return 202, "<html><body>httpx block</body></html>"
+
+        with patch.object(searcher, "_request_httpx", side_effect=fake_httpx), \
+             patch.dict(sys.modules, {"curl_cffi": None, "curl_cffi.requests": None}):
+            with self.assertRaises(SearchBlockedError) as cm:
+                asyncio.run(searcher.search("q", DummyCtx()))
+
+        self.assertEqual(cm.exception.status_code, 202)
+        self.assertEqual(cm.exception.backend, "httpx")
+
+    def test_format_blocked_error_curl_omits_browser_install_hint(self):
+        """A curl-backend 202 must report the block and never advise installing [browser]."""
+        for configured_backend in ("curl", "auto"):
+            with self.subTest(configured_backend=configured_backend):
+                searcher = DuckDuckGoSearcher(backend=configured_backend)
+                err = SearchBlockedError(202, backend="curl")
+                with patch("duckduckgo_mcp_server.server._curl_cffi_available", return_value=False):
+                    message = searcher.format_blocked_error(err)
+                self.assertIn("HTTP 202", message)
+                self.assertIn("blocked or challenged", message)
+                self.assertNotIn("No results were found", message)
+                self.assertNotIn("pip install", message)
+                self.assertNotIn("[browser]", message)
+
+    def test_format_blocked_error_httpx_messaging_depends_on_curl_availability(self):
+        """httpx 202 suggests [browser] only when curl_cffi is not installed."""
+        searcher = DuckDuckGoSearcher(backend="httpx")
+        err = SearchBlockedError(202, backend="httpx")
+
+        with patch("duckduckgo_mcp_server.server._curl_cffi_available", return_value=False):
+            missing_msg = searcher.format_blocked_error(err)
+        self.assertIn("HTTP 202", missing_msg)
+        self.assertNotIn("No results were found", missing_msg)
+        self.assertIn("pip install 'duckduckgo-mcp-server[browser]'", missing_msg)
+
+        with patch("duckduckgo_mcp_server.server._curl_cffi_available", return_value=True):
+            installed_msg = searcher.format_blocked_error(err)
+        self.assertIn("HTTP 202", installed_msg)
+        self.assertNotIn("No results were found", installed_msg)
+        self.assertNotIn("pip install", installed_msg)
+        self.assertIn("already installed", installed_msg)
 
 
 def _serve_html(html_content):

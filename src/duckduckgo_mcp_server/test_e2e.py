@@ -1,6 +1,8 @@
 """End-to-end MCP protocol tests using in-memory client/server sessions."""
 
+import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -185,3 +187,38 @@ async def test_fetch_content_tool_accepts_ref_token(local_http_server, allow_pri
     async with Client(mcp_app) as client:
         result = await client.call_tool("fetch_content", {"url": token})
         assert "Via Token" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_search_tool_reports_curl_202_block_without_browser_hint():
+    """HTTP 202 anomaly page on curl reports a block, not 'No results' + install [browser]."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 202
+    mock_resp.text = (
+        "<html><head><title>DuckDuckGo</title></head>"
+        "<body><div class='anomaly-modal'>challenge</div></body></html>"
+    )
+    mock_resp.raise_for_status = MagicMock()
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    fake_requests = types.SimpleNamespace(AsyncSession=MagicMock(return_value=mock_client))
+    fake_pkg = types.SimpleNamespace(requests=fake_requests)
+
+    previous_backend = ddg_server.searcher.backend
+    ddg_server.searcher.backend = "curl"
+    try:
+        with patch.dict(sys.modules, {"curl_cffi": fake_pkg, "curl_cffi.requests": fake_requests}):
+            async with Client(mcp_app) as client:
+                result = await client.call_tool("search", {"query": "terraform aws provider"})
+                text = result.content[0].text
+                assert "HTTP 202" in text
+                assert "blocked or challenged" in text
+                assert "No results were found" not in text
+                assert "pip install" not in text
+                assert "[browser]" not in text
+    finally:
+        ddg_server.searcher.backend = previous_backend
