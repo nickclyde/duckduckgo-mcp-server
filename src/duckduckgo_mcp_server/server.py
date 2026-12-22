@@ -343,6 +343,31 @@ def _is_search_block(status: int, html: str) -> bool:
     return False
 
 
+def _unwrap_ddg_redirect(link: str) -> str:
+    """Return the target of a DuckDuckGo ``/l/?uddg=`` redirect link.
+
+    Organic results link through ``//duckduckgo.com/l/?uddg=<encoded target>``;
+    anything that is not such a redirect is returned unchanged.
+    """
+    parsed = urllib.parse.urlsplit(link)
+    if (parsed.hostname or "").lower() == "duckduckgo.com" and parsed.path in ("/l/", "/l"):
+        target = urllib.parse.parse_qs(parsed.query).get("uddg", [None])[0]
+        if target:
+            return target
+    return link
+
+
+def _is_ddg_ad_link(link: str) -> bool:
+    """True only for DuckDuckGo ad links (host ``duckduckgo.com``, path ``/y.js``).
+
+    Matching host and path exactly matters: a ``"y.js" in link`` substring
+    check also drops legitimate results whose URL merely contains that
+    substring, e.g. ``example.com/story.js`` or ``example.com/?file=my.js``.
+    """
+    parsed = urllib.parse.urlsplit(link)
+    return (parsed.hostname or "").lower() == "duckduckgo.com" and parsed.path == "/y.js"
+
+
 def _curl_cffi_available() -> bool:
     """Return True if the optional curl_cffi (Chrome TLS impersonation) is installed."""
     try:
@@ -506,15 +531,13 @@ class DuckDuckGoSearcher:
                     continue
 
                 title = link_elem.get_text(strip=True)
-                link = link_elem.get("href", "")
+                # Clean up DuckDuckGo redirect URLs before checking for ads,
+                # so the check sees the real destination either way.
+                link = _unwrap_ddg_redirect(link_elem.get("href", ""))
 
                 # Skip ad results
-                if "y.js" in link:
+                if _is_ddg_ad_link(link):
                     continue
-
-                # Clean up DuckDuckGo redirect URLs
-                if link.startswith("//duckduckgo.com/l/?uddg="):
-                    link = urllib.parse.unquote(link.split("uddg=")[1].split("&")[0])
 
                 snippet_elem = result.select_one(".result__snippet")
                 snippet = snippet_elem.get_text(strip=True) if snippet_elem else ""

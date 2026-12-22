@@ -538,6 +538,54 @@ class TestDuckDuckGoSearcherParsing(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].title, "Real Result")
 
+    def test_search_keeps_urls_containing_y_js_substring(self):
+        # Regression: the ad filter used to be a "y.js" substring check, which
+        # also dropped legitimate URLs that merely contain that substring.
+        html = _make_ddg_html([
+            {"title": "Story", "href": "https://example.com/story.js", "snippet": "S"},
+            {"title": "Company", "href": "https://example.com/company.js", "snippet": "S"},
+            {"title": "Query", "href": "https://example.com/page?file=my.js", "snippet": "S"},
+            {"title": "Other Host Y", "href": "https://example.com/y.js", "snippet": "S"},
+            {"title": "Lookalike Host", "href": "https://duckduckgo.com.evil.com/y.js", "snippet": "S"},
+            {"title": "Ad Result", "href": "https://duckduckgo.com/y.js?ad=1", "snippet": "Ad"},
+            {"title": "Relative Ad", "href": "//duckduckgo.com/y.js?ad=1", "snippet": "Ad"},
+        ])
+        results = self._run_search(html)
+        self.assertEqual(
+            [r.link for r in results],
+            [
+                "https://example.com/story.js",
+                "https://example.com/company.js",
+                "https://example.com/page?file=my.js",
+                "https://example.com/y.js",
+                "https://duckduckgo.com.evil.com/y.js",
+            ],
+        )
+
+    def test_search_keeps_redirected_urls_containing_y_js_substring(self):
+        # Same regression through the uddg= redirect wrapper organic results
+        # actually arrive in: the encoded target still contains "y.js".
+        html = _make_ddg_html([
+            {
+                "title": "Story",
+                "href": "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fstory.js&rut=abc",
+                "snippet": "S",
+            },
+            {
+                "title": "Query",
+                "href": "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage%3Ffile%3Dmy.js&rut=abc",
+                "snippet": "S",
+            },
+        ])
+        results = self._run_search(html)
+        self.assertEqual(
+            [r.link for r in results],
+            [
+                "https://example.com/story.js",
+                "https://example.com/page?file=my.js",
+            ],
+        )
+
     def test_search_respects_max_results(self):
         html = _make_ddg_html([
             {"title": f"R{i}", "href": f"https://r{i}.com", "snippet": f"S{i}"}
