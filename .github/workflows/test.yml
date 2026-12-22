@@ -17,6 +17,14 @@ jobs:
       - run: uv python install ${{ matrix.python-version }}
       - run: uv sync
       - run: uv run python -m pytest src/duckduckgo_mcp_server/ -v
+      - name: Discover tools from the installed search server
+        if: matrix.python-version == '3.12'
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP"
+          uvx --python 3.12 mcp-statecheck@0.2.0 check --timeout 45 --output search.json --stdio -- \
+            uv run --python 3.12 --isolated --no-project --with dist/*.whl duckduckgo-mcp-server
+          jq -e '[.normalized_events[].payload.tools[]?.name] | contains(["search", "fetch_content"])' search.json
 
   quality:
     runs-on: ubuntu-latest
