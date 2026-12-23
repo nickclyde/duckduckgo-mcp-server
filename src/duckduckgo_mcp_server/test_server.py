@@ -1481,6 +1481,28 @@ class TestMarkdownLinks(unittest.TestCase):
         )
         self.assertEqual(md, "[(a)](https://ex.com/w_%28x) b")
 
+    def test_links_survive_outside_paragraphs(self):
+        a = '<a href="https://ex.com/a">docs</a>'
+        link = "[docs](https://ex.com/a)"
+        cases = {
+            f"<div>Read {a} <em>now</em> please.</div>": f"Read {link} *now* please.",
+            f"<table><tr><th>H</th><td>x {a} y</td></tr></table>": f"H\nx {link} y",
+            f"<p><strong>{a}</strong> <code>{a}</code></p>": f"**{link}** {link}",
+            '<a href="https://ex.com/c"><h3>Card</h3><p>Text</p></a>':
+                "### Card\n\nText\n\n<https://ex.com/c>",
+            '<div>x<a href="https://ex.com/e"><div></div></a></div>': "x",
+            "<div>fact<a>[1]</a></div>": "fact[1]",
+            "<div><span>Home</span><span>About</span></div>": "Home\nAbout",
+            "<p><b><div>one</div><div>two</div></b></p>": "**one  two**",
+            "<table><tr><td><b>x<td>y</table>": "x\ny",
+            f"<div>See\n  {a}</div>": f"See\n{link}",
+            "<div><p>a<br>b<br/>c</p></div>": "a\nb\nc",
+            "one\n  two": "one\n  two",
+        }
+        for html, expected in cases.items():
+            with self.subTest(html=html):
+                self.assertEqual(_html_to_text(html, "markdown"), expected)
+
 
 def _patch_backend_client(backend, *, get_return_value=None, get_side_effect=None):
     """Return a context manager that patches the HTTP client for the given backend.

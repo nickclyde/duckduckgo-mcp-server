@@ -3,6 +3,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 import httpx
 from bs4 import BeautifulSoup, NavigableString
+from bs4.element import PreformattedString
 from typing import List, Optional, Union
 from dataclasses import dataclass
 from collections import OrderedDict
@@ -935,37 +936,48 @@ def _safe_markdown_href(href: str) -> Optional[str]:
 
 
 def _safe_markdown_label(label: str) -> str:
-    return re.sub(r"[\r\n\[\]]", "", label or "").strip()
+    return " ".join(re.sub(r"[\[\]]", "", label or "").split())
+
+
+_INLINE_TAGS = ("a", "b", "code", "em", "i", "strong")
+_BLOCK_TAGS = (
+    "blockquote", "dd", "div", "dt", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "ol", "p",
+    "pre", "table", "td", "th", "ul",
+)
 
 
 def _inline_markdown(el) -> str:
     """Render an element and its descendants as inline markdown."""
+    if isinstance(el, PreformattedString):  # comments, doctype
+        return ""
     if isinstance(el, NavigableString):
         return re.sub(r"\s+", " ", str(el))
     name = getattr(el, "name", None)
-    if name == "br":
-        return "\n"
+    if name == "br":  # html.parser can put the text after a <br/> inside it
+        return "\n" + "".join([_inline_markdown(child) for child in el.children])
     if name == "a":
         href = _safe_markdown_href(el.get("href") or "")
         label = _safe_markdown_label(el.get_text(" ", strip=True))
-        if href and label:
-            return f"[{label}]({href})"
-        return label
-    if name == "code":
+        # Without a link the text stays as written, so "[1]" keeps its brackets.
+        raw, text = el.get_text(), f"[{label}]({href})" if href and label else el.get_text(" ", strip=True)
+    elif name == "code" and not el.find("a"):
         return f"`{el.get_text()}`"
-    if name in ("strong", "b"):
-        inner = el.get_text(" ", strip=True)
-        return f"**{inner}**" if inner else ""
-    if name in ("em", "i"):
-        inner = el.get_text(" ", strip=True)
-        return f"*{inner}*" if inner else ""
-    return "".join(_inline_markdown(child) for child in el.children)
+    else:
+        raw = "".join([_inline_markdown(child) for child in el.children])
+        if name in _BLOCK_TAGS:  # inside <p> or bold: keep its words apart
+            return f" {raw} "
+        mark = {"strong": "**", "b": "**", "em": "*", "i": "*"}.get(name)
+        if not mark:
+            return raw
+        text = f"{mark}{raw.strip()}{mark}" if raw.strip() else ""
+    # Keep the spaces at the edges of the element so words do not run together.
+    return (" " if raw[:1].isspace() else "") + text + (" " if raw[-1:].isspace() else "")
 
 
 def _render_markdown(el, parts: list) -> None:
     if isinstance(el, NavigableString):
         text = str(el).strip()
-        if text:
+        if text and not isinstance(el, PreformattedString):
             parts.append(text)
         return
     name = getattr(el, "name", None)
@@ -999,8 +1011,27 @@ def _render_markdown(el, parts: list) -> None:
         parts.append("---")
         parts.append("")
     else:
-        for child in getattr(el, "children", []):
-            _render_markdown(child, parts)
+        start = len(parts)
+        run = ""  # adjacent text and inline elements, kept on one line
+        for child in el.children:
+            if isinstance(child, PreformattedString):
+                continue
+            if isinstance(child, NavigableString):
+                # Drop source indentation next to a tag, but keep it inside raw text.
+                run += re.sub(r"^\s*\n[ \t]+|\n[ \t]+$", "\n", child) if child.strip() else " "
+            elif child.name in _INLINE_TAGS and not child.find(_BLOCK_TAGS):
+                run += _inline_markdown(child)
+            else:
+                if run.strip():
+                    parts.append(run.strip())
+                run = ""
+                _render_markdown(child, parts)
+        if run.strip():
+            parts.append(run.strip())
+        # A link around blocks cannot be written inline, so its target follows them.
+        href = _safe_markdown_href(el.get("href") or "") if el.name == "a" else None
+        if href and any(parts[start:]):
+            parts.append(f"<{href}>")
 
 
 def _html_to_markdown(root) -> str:
