@@ -1,6 +1,8 @@
 """End-to-end MCP protocol tests using in-memory client/server sessions."""
 
+import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -55,9 +57,15 @@ def local_http_server():
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
-                self.send_header("Content-type", "text/html")
+                self.send_header("Content-type", "text/html; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(html_content.encode("utf-8"))
+
+            def do_POST(self):
+                # Drain the form body first: closing the socket with unread data
+                # can reset the connection before the client reads the response.
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.do_GET()
 
             def log_message(self, format, *args):
                 return
@@ -126,6 +134,94 @@ async def test_search_tool_e2e(ddg_html_factory):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "title,snippet,expected_title,expected_snippet",
+    [
+        (
+            "Visiting the <b>Uffizi</b> in Florence",
+            "The <b>Uffizi</b> is open <b>Tuesday</b> to Sunday, 8:15 am to 6:30 pm.",
+            "Visiting the Uffizi in Florence",
+            "The Uffizi is open Tuesday to Sunday, 8:15 am to 6:30 pm.",
+        ),
+        (
+            "The <b>Uffizi</b>, Florence",
+            "<b>Tickets</b>: book ahead.",
+            "The Uffizi, Florence",
+            "Tickets: book ahead.",
+        ),
+        (
+            "Duck<b>Duck</b>Go",
+            "Learn <b>Type</b>Script and C<b>++</b>.",
+            "DuckDuckGo",
+            "Learn TypeScript and C++.",
+        ),
+        (
+            "<b>美术馆</b>开放时间",
+            "周二至<b>周日</b>，8:15 开放。",
+            "美术馆开放时间",
+            "周二至周日，8:15 开放。",
+        ),
+        (
+            "  Uffizi\n\t opening&nbsp;hours  ",
+            "  Open\n\tTuesday&nbsp;to Sunday.  ",
+            "Uffizi opening hours",
+            "Open Tuesday to Sunday.",
+        ),
+    ],
+    ids=["highlighted-words", "punctuation", "partial-words", "chinese", "whitespace"],
+)
+async def test_search_tool_preserves_text_spacing(
+    title, snippet, expected_title, expected_snippet,
+    ddg_html_factory, local_http_server, monkeypatch,
+):
+    html = ddg_html_factory([
+        {"title": title, "href": "https://example.com/museum", "snippet": snippet},
+    ])
+    searcher = ddg_server.DuckDuckGoSearcher(backend="httpx")
+    searcher.BASE_URL = local_http_server(html)
+    monkeypatch.setattr(ddg_server, "searcher", searcher)
+
+    async with Client(mcp_app) as client:
+        result = await client.call_tool("search", {"query": "Uffizi opening hours"})
+        assert not result.is_error
+        text = result.content[0].text
+        assert f"1. {expected_title}\n" in text
+        assert f"   Summary: {expected_snippet}\n" in text
+        assert "   URL: https://example.com/museum\n" in text
+
+
+@pytest.mark.asyncio
+async def test_search_tool_e2e_sends_form_headers(ddg_html_factory):
+    """The search tool's HTTP POST must carry browser form-submission headers
+    (Origin/Referer/Sec-Fetch-Site), without which DuckDuckGo answers 202."""
+    html = ddg_html_factory([
+        {"title": "Headers Result", "href": "https://headers.example.com", "snippet": ""},
+    ])
+
+    mock_resp = MagicMock(spec=httpx.Response)
+    mock_resp.text = html
+    mock_resp.status_code = 200
+    mock_resp.raise_for_status = MagicMock()
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("httpx.AsyncClient", return_value=mock_client):
+        async with Client(mcp_app) as client:
+            result = await client.call_tool("search", {"query": "headers test"})
+            text = result.content[0].text
+            assert "Headers Result" in text
+
+    _, kwargs = mock_client.post.call_args
+    headers = kwargs["headers"]
+    assert headers["Sec-Fetch-Site"] == "same-origin"
+    assert headers["Origin"] == "https://html.duckduckgo.com"
+    assert headers["Referer"] == "https://html.duckduckgo.com/"
+
+
+@pytest.mark.asyncio
 async def test_fetch_content_tool_accepts_backend_param(local_http_server, allow_private_fetches):
     """The fetch_content tool should accept a per-call `backend` argument."""
     html = "<html><body><h1>Backend Param Test</h1></body></html>"
@@ -185,3 +281,38 @@ async def test_fetch_content_tool_accepts_ref_token(local_http_server, allow_pri
     async with Client(mcp_app) as client:
         result = await client.call_tool("fetch_content", {"url": token})
         assert "Via Token" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_search_tool_reports_curl_202_block_without_browser_hint():
+    """HTTP 202 anomaly page on curl reports a block, not 'No results' + install [browser]."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 202
+    mock_resp.text = (
+        "<html><head><title>DuckDuckGo</title></head>"
+        "<body><div class='anomaly-modal'>challenge</div></body></html>"
+    )
+    mock_resp.raise_for_status = MagicMock()
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    fake_requests = types.SimpleNamespace(AsyncSession=MagicMock(return_value=mock_client))
+    fake_pkg = types.SimpleNamespace(requests=fake_requests)
+
+    previous_backend = ddg_server.searcher.backend
+    ddg_server.searcher.backend = "curl"
+    try:
+        with patch.dict(sys.modules, {"curl_cffi": fake_pkg, "curl_cffi.requests": fake_requests}):
+            async with Client(mcp_app) as client:
+                result = await client.call_tool("search", {"query": "terraform aws provider"})
+                text = result.content[0].text
+                assert "HTTP 202" in text
+                assert "blocked or challenged" in text
+                assert "No results were found" not in text
+                assert "pip install" not in text
+                assert "[browser]" not in text
+    finally:
+        ddg_server.searcher.backend = previous_backend

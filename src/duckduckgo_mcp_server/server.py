@@ -99,9 +99,20 @@ def is_ref_token(value: str) -> bool:
     return (value or "").strip().lower().startswith(REF_SCHEME)
 
 
+# Shape of the tokens LinkRegistry.shorten hands out (the bare id is accepted too).
+_REF_TOKEN_RE = re.compile(r"(?:ref://)?[0-9a-f]{8,64}/?", re.IGNORECASE)
+
+
 def _unknown_ref_error(token: str) -> str:
+    """Error text for a token that is not in the registry.
+
+    The value is quoted back only when it has the shape of a real token, so
+    arbitrary caller-supplied text is never echoed into the output (issue #76).
+    """
+    cleaned = (token or "").strip()
+    quoted = f" '{cleaned}'" if _REF_TOKEN_RE.fullmatch(cleaned) else ""
     return (
-        f"Error: Unknown link reference '{(token or '').strip()}'. Only ref:// tokens "
+        f"Error: Unknown link reference{quoted}. Only ref:// tokens "
         "returned by this server's search results can be expanded, and they are "
         "forgotten when the server restarts. Run the search again to get a fresh token."
     )
@@ -328,13 +339,15 @@ SUPPORTED_FETCH_BACKENDS = ("httpx", "curl", "auto")
 
 
 def _is_search_block(status: int, html: str) -> bool:
-    """Detect a fingerprint-based block on the DuckDuckGo HTML search endpoint.
+    """Detect a bot-detection block on the DuckDuckGo HTML search endpoint.
 
-    html.duckduckgo.com now serves an HTTP 202 with an empty results page to
-    clients whose TLS fingerprint it doesn't like (see issue #46). Because 202 is
-    a 2xx status, ``raise_for_status()`` never fires and the empty page silently
-    parses to zero results. A 403 is the other classic block signal, and a truly
-    empty 200 body is treated the same way.
+    html.duckduckgo.com serves an HTTP 202 with an anomaly/challenge page to
+    search requests that do not look like a real browser form submission
+    (issues #46 and #78). Because 202 is a 2xx status, ``raise_for_status()``
+    never fires and the anomaly page silently parses to zero results. A 403 is
+    the other classic block signal, and a truly empty 200 body is treated the
+    same way. ``SEARCH_FORM_HEADERS`` restores the headers a browser sends
+    with the search form POST.
     """
     if status in (202, 403):
         return True
@@ -368,6 +381,23 @@ def _is_ddg_ad_link(link: str) -> bool:
     return (parsed.hostname or "").lower() == "duckduckgo.com" and parsed.path == "/y.js"
 
 
+# Headers a real browser sends when submitting the html.duckduckgo.com search
+# form. Without them DuckDuckGo tends to answer HTTP 202 with an anomaly/challenge
+# page instead of results (issues #46, #78), on both the httpx and the curl_cffi
+# backend. Sending them lets search work on the base install, but it is not a
+# guarantee: DuckDuckGo can still challenge a client, for example after repeated
+# blocked requests, so callers must keep checking ``_is_search_block``.
+SEARCH_FORM_HEADERS = {
+    "Origin": "https://html.duckduckgo.com",
+    "Referer": "https://html.duckduckgo.com/",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
 def _curl_cffi_available() -> bool:
     """Return True if the optional curl_cffi (Chrome TLS impersonation) is installed."""
     try:
@@ -375,6 +405,18 @@ def _curl_cffi_available() -> bool:
     except ImportError:
         return False
     return True
+
+
+class SearchBlockedError(Exception):
+    """Raised when DuckDuckGo returns a bot-detection block or anomaly challenge."""
+
+    def __init__(self, status_code: int, backend: str):
+        self.status_code = status_code
+        self.backend = backend
+        super().__init__(
+            f"DuckDuckGo blocked or challenged the search request "
+            f"(HTTP {status_code}, backend={backend})"
+        )
 
 
 class DuckDuckGoSearcher:
@@ -385,14 +427,13 @@ class DuckDuckGoSearcher:
         "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": "gzip, deflate",
         "Connection": "keep-alive",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
         "Sec-Ch-Ua": '"Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139"',
         "Sec-Ch-Ua-Mobile": "?0",
         "Sec-Ch-Ua-Platform": '"Windows"',
-        "Upgrade-Insecure-Requests": "1",
+        # Form-submission headers: a real browser sends Sec-Fetch-Site: same-origin
+        # (not "none") plus Origin/Referer when posting the search form; without
+        # them DuckDuckGo's bot filter answers HTTP 202 (issues #46, #78).
+        **SEARCH_FORM_HEADERS,
     }
 
     def __init__(
@@ -444,19 +485,18 @@ class DuckDuckGoSearcher:
         """Format results in a natural language style that's easier for LLMs to process"""
         if not results:
             message = (
-                "No results were found for your search query. This could be due to "
-                "DuckDuckGo's bot detection or the query returned no matches. Please try "
-                "rephrasing your search or try again in a few minutes."
+                "No results were found for your search query. The query may have no "
+                "matches, or the request may have failed. Please try rephrasing your "
+                "search or try again in a few minutes."
             )
-            # Only suggest the browser backend when it isn't already installed —
-            # if curl_cffi is present the impersonation fallback already ran, so
-            # pointing the user at an install they've done would just mislead.
-            if not _curl_cffi_available():
+            # Bot-detection blocks are reported by format_blocked_error. The install
+            # hint belongs here only when the curl backend was forced without its
+            # dependency, which also ends up as an empty result list.
+            if self.backend == "curl" and not _curl_cffi_available():
                 message += (
-                    " If this persists, DuckDuckGo may be blocking this server's TLS "
-                    "fingerprint; installing the optional browser backend "
-                    "(pip install 'duckduckgo-mcp-server[browser]') enables Chrome TLS "
-                    "impersonation, which typically resolves it."
+                    " The 'curl' search backend is selected but curl_cffi is not "
+                    "installed; install the optional browser backend "
+                    "(pip install 'duckduckgo-mcp-server[browser]')."
                 )
             return message
 
@@ -470,6 +510,32 @@ class DuckDuckGoSearcher:
             output.append("")  # Empty line between results
 
         return "\n".join(output)
+
+    def format_blocked_error(self, error: SearchBlockedError) -> str:
+        """Format a DuckDuckGo block/challenge error in a natural language style for LLMs."""
+        if error.status_code == 200:
+            detail = "returned an empty response (HTTP 200)"
+        else:
+            detail = f"blocked or challenged the search request (HTTP {error.status_code})"
+        message = (
+            f"DuckDuckGo {detail} using the {error.backend} backend. "
+            "This is typically a temporary bot-detection challenge rather than "
+            "a query with no matches. Please try again in a few minutes."
+        )
+        if error.backend == "httpx":
+            if not _curl_cffi_available():
+                message += (
+                    " If this persists, installing the optional browser backend "
+                    "(pip install 'duckduckgo-mcp-server[browser]') lets the server "
+                    "retry blocked searches with Chrome TLS impersonation."
+                )
+            elif self.backend == "httpx":
+                message += (
+                    " The browser backend (curl_cffi) is already installed; "
+                    "switching --search-backend (or DDG_SEARCH_BACKEND) from "
+                    "'httpx' to 'auto' or 'curl' enables Chrome TLS impersonation."
+                )
+        return message
 
     def _display_url(self, url: str) -> str:
         """Replace an over-long URL with a ref:// token (see LinkRegistry)."""
@@ -530,17 +596,20 @@ class DuckDuckGoSearcher:
                 if not link_elem:
                     continue
 
-                title = link_elem.get_text(strip=True)
-                # Clean up DuckDuckGo redirect URLs before checking for ads,
-                # so the check sees the real destination either way.
-                link = _unwrap_ddg_redirect(link_elem.get("href", ""))
-
-                # Skip ad results
-                if _is_ddg_ad_link(link):
+                title = " ".join(link_elem.get_text().split())
+                try:
+                    # Unwrap DuckDuckGo redirect URLs before checking for ads, so
+                    # the check sees the real destination either way.
+                    link = _unwrap_ddg_redirect(link_elem.get("href", ""))
+                    if _is_ddg_ad_link(link):
+                        continue
+                except ValueError:
+                    # urlsplit rejects malformed URLs (e.g. a bad IPv6 host). Skip
+                    # that one result rather than losing the whole page.
                     continue
 
                 snippet_elem = result.select_one(".result__snippet")
-                snippet = snippet_elem.get_text(strip=True) if snippet_elem else ""
+                snippet = " ".join(snippet_elem.get_text().split()) if snippet_elem else ""
 
                 results.append(
                     SearchResult(
@@ -557,6 +626,9 @@ class DuckDuckGoSearcher:
             await ctx.info(f"Successfully found {len(results)} results")
             return results
 
+        except SearchBlockedError as e:
+            await ctx.error(str(e))
+            raise
         except httpx.TimeoutException:
             await ctx.error("Search request timed out")
             return []
@@ -579,7 +651,15 @@ class DuckDuckGoSearcher:
             return await self._request_curl(data)
 
         if self.backend == "httpx":
-            _status, html = await self._request_httpx(data)
+            try:
+                status, html = await self._request_httpx(data)
+            except httpx.HTTPStatusError as e:
+                status = e.response.status_code if e.response is not None else None
+                if status == 403:
+                    raise SearchBlockedError(403, backend="httpx") from e
+                raise
+            if _is_search_block(status, html):
+                raise SearchBlockedError(status, backend="httpx")
             return html
 
         # auto: httpx first, fall back to curl on a block signal.
@@ -589,7 +669,11 @@ class DuckDuckGoSearcher:
             status = e.response.status_code if e.response is not None else None
             if status == 403:
                 await ctx.info("DuckDuckGo returned HTTP 403 to httpx; retrying with curl backend")
-                return await self._request_curl(data)
+                try:
+                    return await self._request_curl(data)
+                except RuntimeError as curl_err:
+                    await ctx.error(str(curl_err))
+                    raise SearchBlockedError(403, backend="httpx") from curl_err
             raise
         except httpx.ConnectError as e:
             # A rejected/reset TLS handshake surfaces as a ConnectError (not an
@@ -605,7 +689,11 @@ class DuckDuckGoSearcher:
             await ctx.info(
                 f"DuckDuckGo returned a block signal (HTTP {status}) to httpx; retrying with curl backend"
             )
-            return await self._request_curl(data)
+            try:
+                return await self._request_curl(data)
+            except RuntimeError as curl_err:
+                await ctx.error(str(curl_err))
+                raise SearchBlockedError(status, backend="httpx") from curl_err
 
         return html
 
@@ -636,15 +724,27 @@ class DuckDuckGoSearcher:
                 "The 'curl' search backend requires curl_cffi, which is not installed. "
                 "Install the optional extra: pip install 'duckduckgo-mcp-server[browser]'"
             ) from e
-        # Let curl_cffi supply the impersonated browser headers for a consistent
-        # Chrome fingerprint; we only send the search form fields.
+        # curl_cffi supplies the impersonated browser headers for a consistent
+        # Chrome fingerprint; SEARCH_FORM_HEADERS adds the form-submission
+        # headers (Origin/Referer/Sec-Fetch-Site) that DuckDuckGo's bot filter
+        # requires on the search POST (issues #46, #78). Without them the
+        # endpoint answers HTTP 202 with an anomaly page regardless of the
+        # TLS fingerprint.
         async with AsyncSession(impersonate="chrome131", verify=self.ssl_verify) as client:
-            response = await client.post(self.BASE_URL, data=data, timeout=30.0)
+            response = await client.post(
+                self.BASE_URL, data=data, headers=SEARCH_FORM_HEADERS, timeout=30.0
+            )
             if getattr(response, "status_code", None) == 429:
                 await _sleep_retry_after(getattr(response, "headers", None))
-                response = await client.post(self.BASE_URL, data=data, timeout=30.0)
+                response = await client.post(
+                    self.BASE_URL, data=data, headers=SEARCH_FORM_HEADERS, timeout=30.0
+                )
+            status = getattr(response, "status_code", None)
+            html = getattr(response, "text", "")
+            if isinstance(status, int) and _is_search_block(status, html):
+                raise SearchBlockedError(status, backend="curl")
             response.raise_for_status()
-            return response.text
+            return html
 
 
 # Cloudflare / bot-filter challenge signals that appear in response bodies even
@@ -1356,6 +1456,8 @@ async def search(query: str, ctx: Context, max_results: int = 10, region: str = 
     try:
         results = await searcher.search(query, ctx, max_results, region)
         return searcher.format_results_for_llm(results)
+    except SearchBlockedError as e:
+        return searcher.format_blocked_error(e)
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return f"An error occurred while searching: {str(e)}"
