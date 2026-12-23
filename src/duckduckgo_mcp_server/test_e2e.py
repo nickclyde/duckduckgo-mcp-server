@@ -59,7 +59,11 @@ def local_http_server():
                 self.end_headers()
                 self.wfile.write(html_content.encode("utf-8"))
 
-            do_POST = do_GET
+            def do_POST(self):
+                # Drain the form body first: closing the socket with unread data
+                # can reset the connection before the client reads the response.
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.do_GET()
 
             def log_message(self, format, *args):
                 return
