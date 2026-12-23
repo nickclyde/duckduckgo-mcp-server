@@ -316,3 +316,22 @@ async def test_search_tool_reports_curl_202_block_without_browser_hint():
                 assert "[browser]" not in text
     finally:
         ddg_server.searcher.backend = previous_backend
+
+
+@pytest.mark.asyncio
+async def test_search_tool_accepts_backend_param(ddg_html_factory, monkeypatch):
+    """The search tool should accept a per-call `backend` and reject unknown values."""
+    html = ddg_html_factory([
+        {"title": "Via Curl", "href": "https://curl.example.com", "snippet": ""},
+    ])
+    searcher = ddg_server.DuckDuckGoSearcher(backend="httpx")
+    monkeypatch.setattr(searcher, "_request_curl", AsyncMock(return_value=html))
+    monkeypatch.setattr(ddg_server, "searcher", searcher)
+
+    async with Client(mcp_app) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert "backend" in tools["search"].input_schema["properties"]
+        result = await client.call_tool("search", {"query": "q", "backend": "curl"})
+        assert "Via Curl" in result.content[0].text
+        rejected = await client.call_tool("search", {"query": "q", "backend": "wget"})
+        assert rejected.content[0].text.startswith("Error: Unknown search backend")
