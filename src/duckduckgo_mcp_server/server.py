@@ -974,15 +974,22 @@ def _inline_markdown(el) -> str:
     return (" " if raw[:1].isspace() else "") + text + (" " if raw[-1:].isspace() else "")
 
 
-def _render_markdown(el, parts: list) -> None:
-    if isinstance(el, NavigableString):
-        text = str(el).strip()
-        if text and not isinstance(el, PreformattedString):
-            parts.append(text)
-        return
-    name = getattr(el, "name", None)
+def _one_line_markdown(el) -> str:
+    """Render the contents of a list item, quote or heading on one line."""
+    parts: list = []
+    try:
+        _render_markdown(el, parts, "div")
+    except RecursionError:  # e.g. a long list of unclosed <li>, which html.parser nests
+        return el.get_text(" ", strip=True)
+    text = " ".join(part for part in parts if part not in ("", "```"))
+    return text if el.find("pre") else " ".join(text.split())  # <pre> keeps its lines
+
+
+def _render_markdown(el, parts: list, name: Optional[str] = None) -> None:
+    """Append the markdown for el to parts, rendering it as a ``name`` tag if given."""
+    name = name or el.name
     if name in ("h1", "h2", "h3", "h4", "h5", "h6"):
-        parts.append(f"{'#' * int(name[1])} {el.get_text(' ', strip=True)}")
+        parts.append(f"{'#' * int(name[1])} {_one_line_markdown(el)}")
         parts.append("")
     elif name == "p":
         text = _inline_markdown(el).strip()
@@ -998,18 +1005,26 @@ def _render_markdown(el, parts: list) -> None:
         parts.append("```")
         parts.append("")
     elif name in ("ul", "ol"):
-        for i, li in enumerate(el.find_all("li", recursive=False), 1):
-            bullet = f"{i}." if name == "ol" else "-"
-            parts.append(f"{bullet} {li.get_text(' ', strip=True)}")
+        i = 0
+        for child in el.children:
+            if child.name == "li":
+                i += 1
+                bullet = f"{i}." if name == "ol" else "-"
+                parts.append(f"{bullet} {_one_line_markdown(child)}")
+            elif child.name:  # e.g. a sub-list placed directly in the list
+                _render_markdown(child, parts)
+            elif child.strip() and not isinstance(child, PreformattedString):
+                parts.append(child.strip())
         parts.append("")
     elif name == "blockquote":
-        quote = el.get_text(" ", strip=True)
+        quote = _one_line_markdown(el)
         if quote:
             parts.append("> " + quote)
             parts.append("")
     elif name == "hr":
         parts.append("---")
         parts.append("")
+        _render_markdown(el, parts, "div")  # text after a <hr/> can land inside it
     else:
         start = len(parts)
         run = ""  # adjacent text and inline elements, kept on one line

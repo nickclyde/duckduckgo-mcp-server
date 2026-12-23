@@ -1486,6 +1486,11 @@ class TestMarkdownLinks(unittest.TestCase):
         link = "[docs](https://ex.com/a)"
         cases = {
             f"<div>Read {a} <em>now</em> please.</div>": f"Read {link} *now* please.",
+            f"<ul><li>See {a}<!-- hidden --></li></ul>": f"- See {link}",
+            f"<ul><li><b>Note: </b>text <p>x</p><p>{a}</p></li></ul>": f"- **Note:** text x {link}",
+            f"<ul><li>{a}:<pre>x = 1\n  y</pre></li></ul>": f"- {link}: x = 1\n  y",
+            f"<blockquote><p>{a}</p><p>b</p></blockquote>": f"> {link} b",
+            f"<h2>About\n  {a}</h2>": f"## About {link}",
             f"<table><tr><th>H</th><td>x {a} y</td></tr></table>": f"H\nx {link} y",
             f"<p><strong>{a}</strong> <code>{a}</code></p>": f"**{link}** {link}",
             '<a href="https://ex.com/c"><h3>Card</h3><p>Text</p></a>':
@@ -1494,6 +1499,10 @@ class TestMarkdownLinks(unittest.TestCase):
             "<div>fact<a>[1]</a></div>": "fact[1]",
             "<div><span>Home</span><span>About</span></div>": "Home\nAbout",
             "<p><b><div>one</div><div>two</div></b></p>": "**one  two**",
+            f"<ul><li>x<ul><ul><li>{a}</li></ul></ul></li></ul>": f"- x - {link}",
+            "<blockquote><ul><li><pre>x = 1\n  y</pre></li></ul></blockquote>": "> - x = 1\n  y",
+            "<ul><li><p>a<br>b<br/>c</p></li></ul>": "- a b c",
+            "<ul><li><hr>a<hr/>b</li></ul>": "- --- a --- b",
             "<table><tr><td><b>x<td>y</table>": "x\ny",
             f"<div>See\n  {a}</div>": f"See\n{link}",
             "<div><p>a<br>b<br/>c</p></div>": "a\nb\nc",
@@ -1502,6 +1511,10 @@ class TestMarkdownLinks(unittest.TestCase):
         for html, expected in cases.items():
             with self.subTest(html=html):
                 self.assertEqual(_html_to_text(html, "markdown"), expected)
+
+    def test_long_unclosed_list_does_not_exceed_recursion_limit(self):
+        md = _html_to_text("<ul>" + "<li>x" * 2000 + "</ul>", "markdown")
+        self.assertEqual(md.count("x"), 2000)
 
 
 def _patch_backend_client(backend, *, get_return_value=None, get_side_effect=None):
