@@ -924,10 +924,14 @@ def _safe_markdown_href(href: str) -> Optional[str]:
         return None
     if any(ch.isspace() for ch in cleaned):
         return None
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:  # e.g. an unclosed IPv6 bracket
+        return None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return None
-    return cleaned.replace(")", "%29")
+    # An unbalanced parenthesis of either kind breaks the markdown link.
+    return cleaned.replace("(", "%28").replace(")", "%29")
 
 
 def _safe_markdown_label(label: str) -> str:

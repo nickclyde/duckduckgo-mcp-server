@@ -1474,6 +1474,14 @@ class TestParseModes(unittest.TestCase):
         self.assertEqual(duckduckgo_mcp_server.server.fetcher.default_parse_mode, "markdown")
 
 
+class TestMarkdownLinks(unittest.TestCase):
+    def test_link_with_parentheses_or_broken_url(self):
+        md = _html_to_text(
+            '<p><a href="https://ex.com/w_(x">(a)</a> <a href="http://[bad">b</a></p>', "markdown"
+        )
+        self.assertEqual(md, "[(a)](https://ex.com/w_%28x) b")
+
+
 def _patch_backend_client(backend, *, get_return_value=None, get_side_effect=None):
     """Return a context manager that patches the HTTP client for the given backend.
 
