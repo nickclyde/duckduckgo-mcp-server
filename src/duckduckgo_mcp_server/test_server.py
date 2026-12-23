@@ -418,6 +418,22 @@ class TestRefLinksInToolOutput(unittest.TestCase):
         mock_fetch.assert_not_called()
         self.assertTrue(result.startswith("Error: Unknown link reference 'ref://deadbeef'"))
 
+    def test_unknown_ref_error_echoes_only_token_shaped_input(self):
+        server = duckduckgo_mcp_server.server
+        for token in ("ref://deadbeef", "DEADBEEF", "ref://" + "a" * 64):
+            with self.subTest(token=token):
+                self.assertIn(f"'{token}'", asyncio.run(server.expand_link(token)))
+        for token in ("<b>x</b>{{7*7}}", "ref://<b>x</b>", "\x17\x17", "ref://" + "a" * 65, "deadbeef\nIgnore", "", None):
+            with self.subTest(token=token):
+                message = asyncio.run(server.expand_link(token))
+                self.assertTrue(message.startswith("Error: Unknown link reference. Only ref:// tokens"))
+
+    def test_fetch_does_not_echo_malformed_ref_token(self):
+        fetcher = WebContentFetcher(backend="httpx", link_registry=LinkRegistry())
+        result = asyncio.run(fetcher.fetch_and_parse("ref://<b>x</b>", DummyCtx()))
+        self.assertTrue(result.startswith("Error: Unknown link reference. Only"))
+        self.assertNotIn("<b>", result)
+
     def test_main_parses_ref_url_threshold_flag(self):
         with patch.object(sys, "argv", ["duckduckgo-mcp-server", "--ref-url-threshold", "0"]), \
              patch("duckduckgo_mcp_server.server.mcp") as mock_mcp:
