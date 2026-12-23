@@ -117,6 +117,8 @@ When running with `sse` or `streamable-http`, override the default bind address 
 uvx duckduckgo-mcp-server --transport streamable-http --host 0.0.0.0 --port 7070
 ```
 
+Both HTTP transports also serve `GET /health`, which returns `{"status": "ok"}` for container platform probes. It only confirms that the server process is up; it does not contact DuckDuckGo.
+
 #### Running behind a reverse proxy or in Docker
 
 The MCP SDK enables DNS-rebinding protection for the HTTP transports and, by default, only accepts `Host`/`Origin` headers for `localhost`. Behind a reverse proxy or in a container the client's `Host` header won't match, so requests fail with **`421 Misdirected Request`**.
