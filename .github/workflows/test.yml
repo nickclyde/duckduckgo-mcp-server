@@ -18,6 +18,19 @@ jobs:
       - run: uv sync
       - run: uv run python -m pytest src/duckduckgo_mcp_server/ -v
 
+  # Installs the built wheel with freshly resolved dependencies (not uv.lock), as a
+  # new user would, and starts the published command over stdio.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - run: uv python install 3.12
+      - run: uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+      - name: Start the installed server
+        working-directory: ${{ runner.temp }}
+        run: uv run --isolated --no-project --python 3.12 --with dist/*.whl python "$GITHUB_WORKSPACE/.github/scripts/smoke_installed_server.py"
+
   quality:
     runs-on: ubuntu-latest
     steps:
