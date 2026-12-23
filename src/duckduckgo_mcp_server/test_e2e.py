@@ -189,6 +189,37 @@ async def test_search_tool_preserves_text_spacing(
 
 
 @pytest.mark.asyncio
+async def test_search_tool_e2e_sends_form_headers(ddg_html_factory):
+    """The search tool's HTTP POST must carry browser form-submission headers
+    (Origin/Referer/Sec-Fetch-Site), without which DuckDuckGo answers 202."""
+    html = ddg_html_factory([
+        {"title": "Headers Result", "href": "https://headers.example.com", "snippet": ""},
+    ])
+
+    mock_resp = MagicMock(spec=httpx.Response)
+    mock_resp.text = html
+    mock_resp.status_code = 200
+    mock_resp.raise_for_status = MagicMock()
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("httpx.AsyncClient", return_value=mock_client):
+        async with Client(mcp_app) as client:
+            result = await client.call_tool("search", {"query": "headers test"})
+            text = result.content[0].text
+            assert "Headers Result" in text
+
+    _, kwargs = mock_client.post.call_args
+    headers = kwargs["headers"]
+    assert headers["Sec-Fetch-Site"] == "same-origin"
+    assert headers["Origin"] == "https://html.duckduckgo.com"
+    assert headers["Referer"] == "https://html.duckduckgo.com/"
+
+
+@pytest.mark.asyncio
 async def test_fetch_content_tool_accepts_backend_param(local_http_server, allow_private_fetches):
     """The fetch_content tool should accept a per-call `backend` argument."""
     html = "<html><body><h1>Backend Param Test</h1></body></html>"

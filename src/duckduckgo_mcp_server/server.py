@@ -328,19 +328,38 @@ SUPPORTED_FETCH_BACKENDS = ("httpx", "curl", "auto")
 
 
 def _is_search_block(status: int, html: str) -> bool:
-    """Detect a fingerprint-based block on the DuckDuckGo HTML search endpoint.
+    """Detect a bot-detection block on the DuckDuckGo HTML search endpoint.
 
-    html.duckduckgo.com now serves an HTTP 202 with an empty results page to
-    clients whose TLS fingerprint it doesn't like (see issue #46). Because 202 is
-    a 2xx status, ``raise_for_status()`` never fires and the empty page silently
-    parses to zero results. A 403 is the other classic block signal, and a truly
-    empty 200 body is treated the same way.
+    html.duckduckgo.com serves an HTTP 202 with an anomaly/challenge page to
+    search requests that do not look like a real browser form submission
+    (issues #46 and #78). Because 202 is a 2xx status, ``raise_for_status()``
+    never fires and the anomaly page silently parses to zero results. A 403 is
+    the other classic block signal, and a truly empty 200 body is treated the
+    same way. ``SEARCH_FORM_HEADERS`` restores the headers a browser sends
+    with the search form POST.
     """
     if status in (202, 403):
         return True
     if status == 200 and not (html or "").strip():
         return True
     return False
+
+
+# Headers a real browser sends when submitting the html.duckduckgo.com search
+# form. Without them DuckDuckGo tends to answer HTTP 202 with an anomaly/challenge
+# page instead of results (issues #46, #78), on both the httpx and the curl_cffi
+# backend. Sending them lets search work on the base install, but it is not a
+# guarantee: DuckDuckGo can still challenge a client, for example after repeated
+# blocked requests, so callers must keep checking ``_is_search_block``.
+SEARCH_FORM_HEADERS = {
+    "Origin": "https://html.duckduckgo.com",
+    "Referer": "https://html.duckduckgo.com/",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
 
 
 def _curl_cffi_available() -> bool:
@@ -360,14 +379,13 @@ class DuckDuckGoSearcher:
         "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": "gzip, deflate",
         "Connection": "keep-alive",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
         "Sec-Ch-Ua": '"Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139"',
         "Sec-Ch-Ua-Mobile": "?0",
         "Sec-Ch-Ua-Platform": '"Windows"',
-        "Upgrade-Insecure-Requests": "1",
+        # Form-submission headers: a real browser sends Sec-Fetch-Site: same-origin
+        # (not "none") plus Origin/Referer when posting the search form; without
+        # them DuckDuckGo's bot filter answers HTTP 202 (issues #46, #78).
+        **SEARCH_FORM_HEADERS,
     }
 
     def __init__(
@@ -613,13 +631,21 @@ class DuckDuckGoSearcher:
                 "The 'curl' search backend requires curl_cffi, which is not installed. "
                 "Install the optional extra: pip install 'duckduckgo-mcp-server[browser]'"
             ) from e
-        # Let curl_cffi supply the impersonated browser headers for a consistent
-        # Chrome fingerprint; we only send the search form fields.
+        # curl_cffi supplies the impersonated browser headers for a consistent
+        # Chrome fingerprint; SEARCH_FORM_HEADERS adds the form-submission
+        # headers (Origin/Referer/Sec-Fetch-Site) that DuckDuckGo's bot filter
+        # requires on the search POST (issues #46, #78). Without them the
+        # endpoint answers HTTP 202 with an anomaly page regardless of the
+        # TLS fingerprint.
         async with AsyncSession(impersonate="chrome131", verify=self.ssl_verify) as client:
-            response = await client.post(self.BASE_URL, data=data, timeout=30.0)
+            response = await client.post(
+                self.BASE_URL, data=data, headers=SEARCH_FORM_HEADERS, timeout=30.0
+            )
             if getattr(response, "status_code", None) == 429:
                 await _sleep_retry_after(getattr(response, "headers", None))
-                response = await client.post(self.BASE_URL, data=data, timeout=30.0)
+                response = await client.post(
+                    self.BASE_URL, data=data, headers=SEARCH_FORM_HEADERS, timeout=30.0
+                )
             response.raise_for_status()
             return response.text
 
