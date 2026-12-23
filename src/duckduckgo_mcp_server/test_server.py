@@ -27,6 +27,7 @@ from duckduckgo_mcp_server.server import (
     SearchResult,
     SUPPORTED_FETCH_BACKENDS,
     SUPPORTED_RATE_STRATEGIES,
+    SEARCH_FORM_HEADERS,
     WebContentFetcher,
     BlockedURLError,
     _validate_public_url,
@@ -710,11 +711,13 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
         self.assertIn("No results were found", message)
         self.assertNotIn("pip install", message)
 
-    def test_empty_results_message_includes_hint_when_curl_missing(self):
-        searcher = DuckDuckGoSearcher()
+    def test_empty_results_message_hints_only_when_forced_curl_is_missing(self):
         with patch("duckduckgo_mcp_server.server._curl_cffi_available", return_value=False):
-            message = searcher.format_results_for_llm([])
-        self.assertIn("pip install 'duckduckgo-mcp-server[browser]'", message)
+            for backend, expect_hint in (("auto", False), ("httpx", False), ("curl", True)):
+                with self.subTest(backend=backend):
+                    message = DuckDuckGoSearcher(backend=backend).format_results_for_llm([])
+                    self.assertIn("No results were found", message)
+                    self.assertEqual("pip install 'duckduckgo-mcp-server[browser]'" in message, expect_hint)
 
     def test_httpx_backend_does_not_fall_back_on_202(self):
         """Explicit httpx backend detects 202 block without falling back to curl."""
@@ -858,6 +861,72 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
         self.assertNotIn("No results were found", installed_msg)
         self.assertNotIn("pip install", installed_msg)
         self.assertIn("already installed", installed_msg)
+
+
+class TestSearchFormHeaders(unittest.TestCase):
+    """Search POSTs must carry real browser form-submission headers.
+
+    Without Origin/Referer/Sec-Fetch-Site: same-origin, html.duckduckgo.com
+    answers HTTP 202 with an anomaly page that parses to zero results — on
+    both the httpx and the curl_cffi backend (issues #46, #78).
+    """
+
+    def test_form_headers_constant(self):
+        self.assertEqual(SEARCH_FORM_HEADERS["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(SEARCH_FORM_HEADERS["Origin"], "https://html.duckduckgo.com")
+        self.assertEqual(SEARCH_FORM_HEADERS["Referer"], "https://html.duckduckgo.com/")
+
+    def test_searcher_headers_include_form_headers(self):
+        # The httpx backend sends DuckDuckGoSearcher.HEADERS.
+        headers = DuckDuckGoSearcher.HEADERS
+        self.assertEqual(headers["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(headers["Origin"], "https://html.duckduckgo.com")
+        self.assertIn("Referer", headers)
+
+    def test_httpx_search_post_sends_form_headers(self):
+        searcher = DuckDuckGoSearcher()
+        mock_resp = _mock_post_response("<html><body></body></html>")
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("httpx.AsyncClient", return_value=mock_client):
+            asyncio.run(searcher.search("test query", DummyCtx()))
+
+        args, kwargs = mock_client.post.call_args
+        self.assertEqual(args[0], searcher.BASE_URL)
+        headers = kwargs["headers"]
+        self.assertEqual(headers["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(headers["Origin"], "https://html.duckduckgo.com")
+        self.assertEqual(headers["Referer"], "https://html.duckduckgo.com/")
+
+    def test_curl_search_post_sends_form_headers(self):
+        searcher = DuckDuckGoSearcher(backend="curl")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = "<html><body></body></html>"
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_resp)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        # Inject a stub curl_cffi so the lazy import resolves even when the
+        # optional [browser] extra is not installed.
+        stub_pkg = MagicMock()
+        stub_pkg.requests.AsyncSession = MagicMock(return_value=mock_client)
+        with patch.dict(sys.modules, {
+            "curl_cffi": stub_pkg,
+            "curl_cffi.requests": stub_pkg.requests,
+        }):
+            asyncio.run(searcher.search("test query", DummyCtx()))
+
+        args, kwargs = mock_client.post.call_args
+        self.assertEqual(args[0], searcher.BASE_URL)
+        headers = kwargs["headers"]
+        self.assertEqual(headers["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(headers["Origin"], "https://html.duckduckgo.com")
+        self.assertEqual(headers["Referer"], "https://html.duckduckgo.com/")
 
 
 def _serve_html(html_content):

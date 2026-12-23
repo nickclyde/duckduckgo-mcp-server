@@ -147,7 +147,7 @@ As a last resort, `--no-ssl-verify` (or `DDG_SSL_VERIFY=0`) disables certificate
 
 ### Backends (bypassing bot detection)
 
-Some sites — and, as of recently, DuckDuckGo's own search endpoint (`html.duckduckgo.com`) — block the default `httpx` client because of its distinctive TLS fingerprint, regardless of User-Agent. Cloudflare Bot Management and similar filters key on the JA3/TLS handshake, not on headers, so `html.duckduckgo.com` may answer `httpx` with an empty **HTTP 202** page (silently yielding "no results"). An opt-in backend, `curl` (implemented via `curl_cffi`), impersonates a real Chrome browser's TLS handshake and passes through those checks.
+Some sites block the default `httpx` client because of its distinctive TLS fingerprint, regardless of User-Agent. Cloudflare Bot Management and similar filters key on the JA3/TLS handshake, not on headers. An opt-in backend, `curl` (implemented via `curl_cffi`), impersonates a real Chrome browser's TLS handshake and passes through those checks.
 
 Both the `search` tool and the `fetch_content` tool support these backends.
 
@@ -190,18 +190,20 @@ For `fetch_content`, the default stays `httpx` so users who don't need the imper
 
 #### Search backend
 
-Because DuckDuckGo's search endpoint now fingerprint-blocks plain `httpx`, the `search` tool defaults to **`auto`**: it tries `httpx` first and falls back to `curl` when it detects a block (HTTP 202/403). The fallback only works if the `[browser]` extra is installed; otherwise search returns a message telling you to install it.
+DuckDuckGo's search endpoint (`html.duckduckgo.com`) answers search POSTs that lack the headers a browser sends with its search form (`Origin`, `Referer`, `Sec-Fetch-Site: same-origin`) with an **HTTP 202** anomaly page instead of results. The `search` tool sends these headers on both backends, so search normally works on the default install. DuckDuckGo can still challenge a client that sends many requests, in which case waiting a few minutes usually helps.
+
+The `search` tool defaults to **`auto`**: it tries `httpx` first and falls back to `curl` if it still detects a block (HTTP 202/403). The fallback only works if the `[browser]` extra is installed. If a search is still blocked, the tool says so and reports the HTTP status instead of "no results".
 
 Configure the search backend with the `--search-backend` CLI flag or the `DDG_SEARCH_BACKEND` environment variable (`auto` (default) / `httpx` / `curl`):
 
 ```bash
-# Recommended: install the browser extra so the auto fallback can impersonate Chrome
+# Optional: install the browser extra so the auto fallback can impersonate Chrome
 uvx --with "duckduckgo-mcp-server[browser]" duckduckgo-mcp-server
 
 # Force curl for every search
 uvx --with "duckduckgo-mcp-server[browser]" duckduckgo-mcp-server --search-backend curl
 
-# Opt out of the fallback (legacy behavior — may return no results while blocked)
+# Opt out of the fallback (httpx only)
 uvx duckduckgo-mcp-server --search-backend httpx
 ```
 
