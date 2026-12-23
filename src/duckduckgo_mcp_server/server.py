@@ -346,10 +346,11 @@ def _is_search_block(status: int, html: str) -> bool:
 
 
 # Headers a real browser sends when submitting the html.duckduckgo.com search
-# form. Without them DuckDuckGo answers HTTP 202 with an anomaly/challenge page
-# instead of results (issues #46, #78) — observed on both the httpx and the
-# curl_cffi backend, with and without TLS impersonation. Sending them makes
-# search work on the base install (no [browser] extra required).
+# form. Without them DuckDuckGo tends to answer HTTP 202 with an anomaly/challenge
+# page instead of results (issues #46, #78), on both the httpx and the curl_cffi
+# backend. Sending them lets search work on the base install, but it is not a
+# guarantee: DuckDuckGo can still challenge a client, for example after repeated
+# blocked requests, so callers must keep checking ``_is_search_block``.
 SEARCH_FORM_HEADERS = {
     "Origin": "https://html.duckduckgo.com",
     "Referer": "https://html.duckduckgo.com/",

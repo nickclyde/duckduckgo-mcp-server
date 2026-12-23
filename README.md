@@ -190,7 +190,7 @@ For `fetch_content`, the default stays `httpx` so users who don't need the imper
 
 #### Search backend
 
-DuckDuckGo's search endpoint (`html.duckduckgo.com`) answers search POSTs that lack the headers a browser sends with its search form (`Origin`, `Referer`, `Sec-Fetch-Site: same-origin`) with an **HTTP 202** anomaly page, which silently yields "no results". The `search` tool sends these headers on both backends, so search works on the default install.
+DuckDuckGo's search endpoint (`html.duckduckgo.com`) answers search POSTs that lack the headers a browser sends with its search form (`Origin`, `Referer`, `Sec-Fetch-Site: same-origin`) with an **HTTP 202** anomaly page, which silently yields "no results". The `search` tool sends these headers on both backends, so search normally works on the default install. DuckDuckGo can still challenge a client that sends many requests, in which case waiting a few minutes usually helps.
 
 The `search` tool defaults to **`auto`**: it tries `httpx` first and falls back to `curl` if it still detects a block (HTTP 202/403). The fallback only works if the `[browser]` extra is installed; otherwise search returns a message telling you to install it.
 
