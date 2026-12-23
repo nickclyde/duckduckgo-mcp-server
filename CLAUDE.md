@@ -45,7 +45,7 @@ uv run --with pip-audit pip-audit --desc
 Single-module server in `src/duckduckgo_mcp_server/server.py` with these main classes:
 
 - **`DuckDuckGoSearcher`** — Scrapes DuckDuckGo's HTML endpoint (`html.duckduckgo.com/html`) via POST requests. Parses results with BeautifulSoup. Handles SafeSearch (`kp` param) and region (`kl` param) configuration.
-- **`WebContentFetcher`** — Fetches arbitrary URLs, strips non-content elements (script, style, nav, header, footer), and returns cleaned text truncated to 8000 chars. Parsed pages are kept in an in-memory `TTLCache` so pagination does not re-download.
+- **`WebContentFetcher`** — Fetches arbitrary URLs, strips non-content elements (script, style, nav, header, footer), and returns cleaned text truncated to 8000 chars. PDFs (by content type or `%PDF-` signature) go through `_pdf_to_text` (pypdf, in a worker thread, with size and time limits). Parsed pages are kept in an in-memory `TTLCache` so pagination does not re-download.
 - **`RateLimiter`** — Sliding-window limiter (default). `TokenBucketLimiter` is the optional burst-then-smooth strategy. `HostRateLimiter` adds a per-host fetch cap. HTTP 429 honors `Retry-After` and retries once. Cache hits skip the fetch limiter.
 - **`TTLCache`** — TTL + LRU cache used by `fetch_content`. Disabled when TTL or max entries is 0.
 - **`LinkRegistry`** — In-memory LRU map behind `ref://<id>` tokens (issue #43). Search output replaces URLs longer than `DDG_REF_URL_THRESHOLD` with tokens; `fetch_content` resolves them before the SSRF guard; `expand_link` returns the original. Shared module-level instance `links`.
@@ -78,6 +78,7 @@ Environment variables read at startup (not per-request):
 - `mcp[cli]>=2.1.1,<3` (`MCPServer` API; v1's `mcp.server.fastmcp` no longer exists)
 - `httpx>=0.28.1` + `httpcore>=1.0.8` (async HTTP client; httpcore 1.0.8+ required for Python 3.14)
 - `beautifulsoup4` (HTML parsing)
+- `pypdf` (PDF text extraction)
 - Dev: `pytest`, `pytest-asyncio`, `anyio`
 - Build system: `hatchling`
 - Package manager: `uv`

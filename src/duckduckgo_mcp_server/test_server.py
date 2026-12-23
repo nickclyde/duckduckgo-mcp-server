@@ -1,5 +1,6 @@
 import asyncio
 import json
+import io
 import os
 import sys
 import tempfile
@@ -1066,9 +1067,131 @@ def _serve_html(html_content):
     return url, stop
 
 
+def _serve_bytes(body, content_type):
+    """Like _serve_html, but for a raw body with an explicit content type."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-type", content_type)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    # Poll often so stop() returns quickly.
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+
+    def stop():
+        server.shutdown()
+        thread.join()
+
+    return f"http://127.0.0.1:{server.server_address[1]}", stop
+
+
+def _make_pdf(*page_texts, password=None):
+    """Build a small PDF with one line of text per page ("" for a blank page)."""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    for page_text in page_texts:
+        page = writer.add_blank_page(width=300, height=200)
+        if not page_text:
+            continue
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 20 100 Td ({page_text}) Tj ET".encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    if password is not None:
+        writer.encrypt(user_password=password, owner_password="owner", algorithm="RC4-128")
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
 # Backends to exercise in the parameterized fetcher tests. curl is only included
 # when curl_cffi is actually installed (the optional [browser] extra).
 _FETCH_BACKENDS_FOR_TESTING = ["httpx"] + (["curl"] if HAS_CURL_CFFI else [])
+
+
+class TestPdfContent(unittest.TestCase):
+    def _fetch(self, body, content_type="application/pdf", fetcher=None, **kwargs):
+        url, stop = _serve_bytes(body, content_type)
+        try:
+            fetcher = fetcher or WebContentFetcher(allow_private_urls=True)
+            return asyncio.run(fetcher.fetch_and_parse(url, DummyCtx(), **kwargs))
+        finally:
+            stop()
+
+    def test_pdf_text_is_extracted_on_every_backend(self):
+        pdf = _make_pdf("Hello from page one", "Second page text")
+        for backend in _FETCH_BACKENDS_FOR_TESTING + ["auto"]:
+            with self.subTest(backend=backend):
+                result = self._fetch(pdf, backend=backend)
+                self.assertIn("Hello from page one\n\nSecond page text", result)
+                self.assertNotIn("%PDF-", result)
+
+    def test_pdf_is_detected_by_signature(self):
+        result = self._fetch(_make_pdf("Octet stream"), content_type="application/octet-stream")
+        self.assertIn("Octet stream", result)
+        self.assertNotIn("%PDF-", result)
+
+    def test_html_mentioning_the_signature_is_not_a_pdf(self):
+        result = self._fetch(b"<html><body><p>Files start with %PDF-</p></body></html>", "text/html")
+        self.assertIn("Files start with %PDF-", result)
+
+    def test_pdf_pagination_uses_the_cache(self):
+        pdf = _make_pdf("abcdefghij")
+        fetcher = WebContentFetcher(allow_private_urls=True)
+        url, stop = _serve_bytes(pdf, "application/pdf")
+        try:
+            first = asyncio.run(fetcher.fetch_and_parse(url, DummyCtx(), max_length=4))
+        finally:
+            stop()
+        # The server is gone, so this can only come from the cache.
+        second = asyncio.run(fetcher.fetch_and_parse(url, DummyCtx(), start_index=4, max_length=4))
+        self.assertTrue(first.startswith("abcd\n"))
+        self.assertTrue(second.startswith("efgh\n"))
+        self.assertIn("cache=hit", second)
+
+    def test_pdf_failures_are_explained_and_not_cached(self):
+        cases = {
+            "no text layer": _make_pdf("", ""),
+            "password-protected": _make_pdf("secret", password="hunter2"),
+            "could not be read": b"%PDF-1.7\nnot really a pdf",
+        }
+        for reason, body in cases.items():
+            with self.subTest(reason=reason):
+                fetcher = WebContentFetcher(allow_private_urls=True)
+                result = self._fetch(body, fetcher=fetcher)
+                self.assertTrue(result.startswith("Error: No text could be extracted from this PDF"))
+                self.assertIn(reason, result)
+                self.assertEqual(len(fetcher.cache), 0)
+
+    def test_pdf_with_empty_user_password_is_readable(self):
+        self.assertIn("Open anyway", self._fetch(_make_pdf("Open anyway", password="")))
+
+    def test_pdf_size_limit(self):
+        with patch("duckduckgo_mcp_server.server._MAX_PDF_BYTES", 100):
+            self.assertIn("the limit is", self._fetch(_make_pdf("Too big")))
+
+    def test_pdf_time_budget_keeps_the_pages_already_read(self):
+        # deadline is set at t=0; page 1 starts in time, page 2 does not.
+        with patch("duckduckgo_mcp_server.server.time.monotonic", side_effect=[0.0, 1.0, 999.0]):
+            text = duckduckgo_mcp_server.server._pdf_to_text(_make_pdf("One", "Two"))
+        self.assertTrue(text.startswith("One\n\n[PDF text extraction stopped after 1 of 2 pages"))
+        self.assertNotIn("Two", text)
 
 
 class TestWebContentFetcher(unittest.TestCase):
