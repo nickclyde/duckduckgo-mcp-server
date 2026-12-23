@@ -99,9 +99,20 @@ def is_ref_token(value: str) -> bool:
     return (value or "").strip().lower().startswith(REF_SCHEME)
 
 
+# Shape of the tokens LinkRegistry.shorten hands out (the bare id is accepted too).
+_REF_TOKEN_RE = re.compile(r"(?:ref://)?[0-9a-f]{8,64}/?", re.IGNORECASE)
+
+
 def _unknown_ref_error(token: str) -> str:
+    """Error text for a token that is not in the registry.
+
+    The value is quoted back only when it has the shape of a real token, so
+    arbitrary caller-supplied text is never echoed into the output (issue #76).
+    """
+    cleaned = (token or "").strip()
+    quoted = f" '{cleaned}'" if _REF_TOKEN_RE.fullmatch(cleaned) else ""
     return (
-        f"Error: Unknown link reference '{(token or '').strip()}'. Only ref:// tokens "
+        f"Error: Unknown link reference{quoted}. Only ref:// tokens "
         "returned by this server's search results can be expanded, and they are "
         "forgotten when the server restarts. Run the search again to get a fresh token."
     )
