@@ -58,7 +58,7 @@ Environment variables read at startup (not per-request):
 - `DDG_SAFE_SEARCH`: `STRICT` | `MODERATE` (default) | `OFF`
 - `DDG_REGION`: Region code like `us-en`, `cn-zh`, `jp-ja`, `wt-wt`
 - `DDG_ALLOW_PRIVATE_URLS`: `1`/`true` to let `fetch_content` reach loopback/private/link-local/metadata addresses (default off — SSRF guard). Also settable via `--allow-private-urls`.
-- `DDG_SEARCH_BACKEND`: `auto` (default) | `httpx` | `curl` — HTTP backend for the search tool. Both backends send the browser form-submission headers in `SEARCH_FORM_HEADERS` (`Origin`, `Referer`, `Sec-Fetch-Site: same-origin`); without them DuckDuckGo usually answers HTTP 202 with an anomaly page (blocks can still occur with them). `auto` falls back to curl_cffi Chrome TLS impersonation if a block (HTTP 202/403) still occurs; `curl`/fallback need the `[browser]` extra. Also settable via `--search-backend`.
+- `DDG_SEARCH_BACKEND`: `auto` (default) | `httpx` | `curl` — HTTP backend for the search tool. Both backends send the browser form-submission headers in `SEARCH_FORM_HEADERS` (`Origin`, `Referer`, `Sec-Fetch-Site: same-origin`); without them DuckDuckGo usually answers HTTP 202 with an anomaly page (blocks can still occur with them). `auto` falls back to curl_cffi Chrome TLS impersonation if a block (HTTP 202/403) still occurs; `curl`/fallback need the `[browser]` extra. Also settable via `--search-backend`; the `search` tool's `backend` argument overrides it per call.
 - `DDG_ALLOWED_HOSTS` / `DDG_ALLOWED_ORIGINS`: comma-separated Host/Origin allow-lists for the HTTP transports (DNS-rebinding protection). Needed behind a reverse proxy / in Docker to avoid `421 Misdirected Request`. Also `--allowed-hosts` / `--allowed-origins`, or `--disable-dns-rebinding-protection` (`DDG_DISABLE_DNS_REBINDING_PROTECTION`).
 - `DDG_CA_CERTS`: path to a PEM CA bundle for verifying TLS on outbound requests (needed behind TLS-intercepting proxies — httpx no longer reads `SSL_CERT_FILE`). `DDG_SSL_VERIFY=0` disables verification entirely (discouraged). Also `--ca-certs` / `--no-ssl-verify`. Applies to all four client sites (httpx + curl_cffi, search + fetch).
 - `DDG_RATE_LIMIT_STRATEGY`: `sliding` (default) or `token_bucket`. Also `--rate-limit-strategy`.
@@ -71,7 +71,7 @@ Environment variables read at startup (not per-request):
 
 - **Unit tests** (`test_server.py`): 128 tests using `unittest` style with `unittest.mock.patch` to mock httpx. Covers rate limiter, search parsing, content fetching errors, and configuration.
 - **E2E tests** (`test_e2e.py`): 8 tests using `pytest-asyncio` with the MCP SDK's in-memory `mcp.client.Client(server)` for MCP client/server testing.
-- **CI**: GitHub Actions (`.github/workflows/test.yml`) runs a `test` job (pytest on Python 3.10–3.14) and a `quality` job (`ruff check` — blocking — plus a non-blocking `pip-audit` dependency scan), all using `astral-sh/setup-uv`.
+- **CI**: GitHub Actions (`.github/workflows/test.yml`) runs a `test` job (pytest on Python 3.10–3.14), a `package` job (installs the built wheel and starts it over stdio via `.github/scripts/smoke_installed_server.py`), and a `quality` job (`ruff check` — blocking — plus a non-blocking `pip-audit` dependency scan), all using `astral-sh/setup-uv`.
 
 ## Key Dependencies
 

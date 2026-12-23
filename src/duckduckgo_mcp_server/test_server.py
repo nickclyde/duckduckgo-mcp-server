@@ -1,4 +1,5 @@
 import asyncio
+import json
 import io
 import os
 import sys
@@ -908,6 +909,38 @@ class TestDuckDuckGoSearcherBackend(unittest.TestCase):
 
         self.assertEqual(cm.exception.status_code, 202)
         self.assertEqual(cm.exception.backend, "httpx")
+
+    def test_per_call_backend_overrides_configured_backend(self):
+        html = _make_ddg_html([{"title": "OK", "href": "https://ok.example.com", "snippet": "S"}])
+        for configured, override, expected in (
+            ("httpx", "curl", "curl"),
+            ("curl", "httpx", "httpx"),
+            ("curl", None, "curl"),
+        ):
+            with self.subTest(configured=configured, override=override):
+                searcher = DuckDuckGoSearcher(backend=configured)
+                with patch.object(searcher, "_request_httpx", new_callable=AsyncMock, return_value=(200, html)) as via_httpx, \
+                     patch.object(searcher, "_request_curl", new_callable=AsyncMock, return_value=html) as via_curl:
+                    results = asyncio.run(searcher.search("q", DummyCtx(), backend=override))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(via_curl.called, expected == "curl")
+                self.assertEqual(via_httpx.called, expected == "httpx")
+                # The override is for one call only.
+                self.assertEqual(searcher.backend, configured)
+
+    def test_per_call_backend_rejects_unknown_value(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(DuckDuckGoSearcher().search("q", DummyCtx(), backend="wget"))
+
+    def test_messages_use_the_per_call_backend(self):
+        searcher = DuckDuckGoSearcher(backend="auto")
+        with patch("duckduckgo_mcp_server.server._curl_cffi_available", return_value=False):
+            self.assertIn("pip install", searcher.format_results_for_llm([], backend="curl"))
+            self.assertNotIn("pip install", searcher.format_results_for_llm([]))
+        with patch("duckduckgo_mcp_server.server._curl_cffi_available", return_value=True):
+            err = SearchBlockedError(202, backend="httpx")
+            self.assertIn("backend='auto'", searcher.format_blocked_error(err, backend="httpx"))
+            self.assertNotIn("backend='auto'", searcher.format_blocked_error(err))
 
     def test_format_blocked_error_curl_omits_browser_install_hint(self):
         """A curl-backend 202 must report the block and never advise installing [browser]."""
@@ -2084,3 +2117,20 @@ class TestConfiguration(unittest.TestCase):
         call_kwargs = mock_client.post.call_args
         post_data = call_kwargs.kwargs.get("data") or call_kwargs[1].get("data")
         self.assertEqual(post_data["kl"], "us-en")
+
+
+class TestHealthEndpoint(unittest.TestCase):
+    def test_health_check_returns_ok(self):
+        response = asyncio.run(duckduckgo_mcp_server.server.health_check(MagicMock()))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body), {"status": "ok"})
+
+    def test_health_route_is_registered(self):
+        paths = [
+            route.path
+            for route in duckduckgo_mcp_server.server.mcp.streamable_http_app().routes
+            if isinstance(route, StarletteRoute)
+        ]
+
+        self.assertIn(duckduckgo_mcp_server.server.HEALTH_PATH, paths)
