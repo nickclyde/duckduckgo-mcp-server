@@ -273,7 +273,7 @@ async def fetch_content(
 ) -> str
 ```
 
-Fetches and parses content from a webpage.
+Fetches and parses content from a webpage or PDF document.
 
 **Parameters:**
 - `url`: The webpage URL to fetch content from, or a `ref://<id>` token from search results
@@ -342,6 +342,10 @@ The full original URL, or an error if the token is unknown. Tokens live in memor
 | `text` | Historical default. Strip chrome, return flattened page text. |
 | `main` | Keep the primary `article` / `main` / content container only. |
 | `markdown` | Same primary content, rendered as lightweight markdown (headings, lists, links, code). |
+
+### PDF documents
+
+`fetch_content` returns the text layer of PDF files, with the same pagination and caching as web pages. `parse_mode` does not apply to them. Scanned or image-only PDFs, password-protected files, and files over 25 MB return an error that says why. Extraction stops after about 20 seconds on very long documents, and the text then ends with a note saying how many pages were read.
 
 ### Content Safety
 

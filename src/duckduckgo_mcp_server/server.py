@@ -1,11 +1,12 @@
 from mcp.server.mcpserver import MCPServer, Context
 import httpx
 from bs4 import BeautifulSoup, NavigableString
-from typing import List, Optional
+from typing import List, Optional, Union
 from dataclasses import dataclass
 from collections import OrderedDict
 import urllib.parse
 import hashlib
+import io
 import sys
 import traceback
 import asyncio
@@ -1001,6 +1002,68 @@ def _html_to_text(html: str, mode: str = "text") -> str:
     return _html_to_markdown(root)
 
 
+# Limits on PDF text extraction. Parsing is CPU-bound and the input is untrusted,
+# so refuse very large files and stop between pages once the time budget is spent.
+_MAX_PDF_BYTES = 25 * 1024 * 1024
+_PDF_TIME_BUDGET_SECONDS = 20.0
+
+
+class PdfExtractionError(Exception):
+    """Raised when no text can be extracted from a PDF."""
+
+
+def _response_body(response) -> Union[str, bytes]:
+    """Return raw bytes for a PDF response and decoded text for anything else.
+
+    Servers often send PDFs as application/octet-stream, so the ``%PDF-``
+    signature counts as well as the declared content type.
+    """
+    content_type = str(response.headers.get("content-type") or "")
+    if content_type.split(";")[0].strip().lower() == "application/pdf":
+        return response.content
+    if response.content[:5] == b"%PDF-":
+        return response.content
+    return response.text
+
+
+def _pdf_to_text(data: bytes) -> str:
+    """Extract the text layer of a PDF. Blocking; run it off the event loop."""
+    if len(data) > _MAX_PDF_BYTES:
+        raise PdfExtractionError(
+            f"the PDF is {len(data) / (1024 * 1024):.0f} MB; the limit is "
+            f"{_MAX_PDF_BYTES // (1024 * 1024)} MB"
+        )
+    # Imported here so servers that never see a PDF do not pay for it at startup.
+    from pypdf import PdfReader
+
+    deadline = time.monotonic() + _PDF_TIME_BUDGET_SECONDS
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        # Many PDFs are encrypted with an empty user password and open normally.
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise PdfExtractionError("the PDF is password-protected")
+        total = len(reader.pages)
+        parts = []
+        read = 0
+        while read < total and time.monotonic() < deadline:
+            parts.append(reader.pages[read].extract_text() or "")
+            read += 1
+    except PdfExtractionError:
+        raise
+    except Exception as e:
+        # Malformed files surface as many different exception types.
+        raise PdfExtractionError(f"the PDF could not be read ({type(e).__name__})") from e
+
+    text = "\n\n".join(part.strip() for part in parts if part.strip())
+    if not text:
+        raise PdfExtractionError(
+            "the PDF has no text layer; it is probably a scan or contains only images"
+        )
+    if read < total:
+        text += f"\n\n[PDF text extraction stopped after {read} of {total} pages: time limit reached]"
+    return text
+
+
 class WebContentFetcher:
     def __init__(
         self,
@@ -1072,11 +1135,12 @@ class WebContentFetcher:
         if not self.allow_private_urls:
             await _validate_public_url(url)
 
-    async def _fetch_httpx(self, url: str) -> str:
+    async def _fetch_httpx(self, url: str) -> Union[str, bytes]:
         """Fetch URL via httpx, validating the target and every redirect hop.
 
         Redirects are followed manually (not via follow_redirects=True) so the SSRF
-        guard runs on each hop. Raises httpx.HTTPStatusError on non-2xx.
+        guard runs on each hop. Raises httpx.HTTPStatusError on non-2xx. Returns
+        bytes for a PDF (see _response_body).
         """
         async with httpx.AsyncClient(follow_redirects=False, verify=self.ssl_verify) as client:
             current = url
@@ -1103,10 +1167,10 @@ class WebContentFetcher:
                     current = str(httpx.URL(current).join(location))
                     continue
                 response.raise_for_status()
-                return response.text
+                return _response_body(response)
             raise httpx.HTTPError(f"too many redirects (>{_MAX_REDIRECTS})")
 
-    async def _fetch_curl(self, url: str) -> str:
+    async def _fetch_curl(self, url: str) -> Union[str, bytes]:
         """Fetch URL via curl_cffi with Chrome 131 TLS impersonation.
 
         Redirects are followed manually so the SSRF guard runs on each hop.
@@ -1131,10 +1195,10 @@ class WebContentFetcher:
                     current = urllib.parse.urljoin(current, location)
                     continue
                 response.raise_for_status()
-                return response.text
+                return _response_body(response)
             raise httpx.HTTPError(f"too many redirects (>{_MAX_REDIRECTS})")
 
-    async def _fetch_auto(self, url: str, ctx: Context) -> str:
+    async def _fetch_auto(self, url: str, ctx: Context) -> Union[str, bytes]:
         """
         Try httpx first. On signals that usually indicate TLS-fingerprint blocking
         (403, or a Cloudflare challenge body at 200), fall back to curl.
@@ -1148,7 +1212,7 @@ class WebContentFetcher:
                 return await self._fetch_curl(url)
             raise
 
-        if _is_cloudflare_challenge_body(html):
+        if isinstance(html, str) and _is_cloudflare_challenge_body(html):
             await ctx.info(f"httpx got Cloudflare challenge for {url}; retrying with curl backend")
             return await self._fetch_curl(url)
 
@@ -1219,13 +1283,17 @@ class WebContentFetcher:
                 )
 
                 if effective_backend == "httpx":
-                    html = await self._fetch_httpx(url)
+                    body = await self._fetch_httpx(url)
                 elif effective_backend == "curl":
-                    html = await self._fetch_curl(url)
+                    body = await self._fetch_curl(url)
                 else:  # auto
-                    html = await self._fetch_auto(url, ctx)
+                    body = await self._fetch_auto(url, ctx)
 
-                text = _html_to_text(html, effective_mode)
+                if isinstance(body, bytes):
+                    # parse_mode selects an HTML extractor, so it has no effect here.
+                    text = await asyncio.to_thread(_pdf_to_text, body)
+                else:
+                    text = _html_to_text(body, effective_mode)
                 if cache_key is not None:
                     self.cache.set(cache_key, text)
             else:
@@ -1268,6 +1336,9 @@ class WebContentFetcher:
                 "private/internal addresses to prevent SSRF. If this is a trusted local "
                 "deployment, set DDG_ALLOW_PRIVATE_URLS=1 (or pass --allow-private-urls)."
             )
+        except PdfExtractionError as e:
+            await ctx.error(f"PDF extraction failed for {url}: {e}")
+            return f"Error: No text could be extracted from this PDF: {e}."
         except httpx.TimeoutException:
             await ctx.error(f"Request timed out for URL: {url}")
             return "Error: The request timed out while trying to fetch the webpage."
@@ -1472,7 +1543,7 @@ async def fetch_content(
     backend: Optional[str] = None,
     parse_mode: Optional[str] = None,
 ) -> str:
-    """Fetch and extract the main text content from a webpage. Strips out navigation, headers, footers, scripts, and styles to return clean readable text. Use this after searching to read the full content of a specific result. Supports pagination for long pages via start_index and max_length. Repeated or paginated reads of the same URL reuse an in-memory cache (default TTL 5 minutes) so the page is downloaded once.
+    """Fetch and extract the main text content from a webpage. Strips out navigation, headers, footers, scripts, and styles to return clean readable text. Use this after searching to read the full content of a specific result. Supports pagination for long pages via start_index and max_length. Repeated or paginated reads of the same URL reuse an in-memory cache (default TTL 5 minutes) so the page is downloaded once. PDF documents are returned as extracted text.
 
     parse_mode controls extraction: 'text' (default, flattened page text), 'main' (primary article/main content only), or 'markdown' (headings, lists, and links preserved).
 
