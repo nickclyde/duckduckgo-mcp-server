@@ -196,7 +196,7 @@ DuckDuckGo's search endpoint (`html.duckduckgo.com`) answers search POSTs that l
 
 The `search` tool defaults to **`auto`**: it tries `httpx` first and falls back to `curl` if it still detects a block (HTTP 202/403). The fallback only works if the `[browser]` extra is installed. If a search is still blocked, the tool says so and reports the HTTP status instead of "no results".
 
-Configure the search backend with the `--search-backend` CLI flag or the `DDG_SEARCH_BACKEND` environment variable (`auto` (default) / `httpx` / `curl`):
+Configure the server-wide search backend with the `--search-backend` CLI flag or the `DDG_SEARCH_BACKEND` environment variable (`auto` (default) / `httpx` / `curl`):
 
 ```bash
 # Optional: install the browser extra so the auto fallback can impersonate Chrome
@@ -208,6 +208,8 @@ uvx --with "duckduckgo-mcp-server[browser]" duckduckgo-mcp-server --search-backe
 # Opt out of the fallback (httpx only)
 uvx duckduckgo-mcp-server --search-backend httpx
 ```
+
+The `search` tool also accepts a `backend` argument that overrides the default for that single call.
 
 ### Development
 
@@ -238,7 +240,7 @@ uv run python -m pytest src/duckduckgo_mcp_server/test_e2e.py -v
 ### 1. Search Tool
 
 ```python
-async def search(query: str, max_results: int = 10, region: str = "") -> str
+async def search(query: str, max_results: int = 10, region: str = "", backend: Optional[str] = None) -> str
 ```
 
 Performs a web search on DuckDuckGo and returns formatted results.
@@ -247,6 +249,7 @@ Performs a web search on DuckDuckGo and returns formatted results.
 - `query`: Search query string
 - `max_results`: Maximum number of results to return (default: 10)
 - `region`: (Optional) Region/language code to override the default. Leave empty to use the configured default region.
+- `backend`: (Optional) Per-call override of the search backend (`"httpx"`, `"curl"`, or `"auto"`). When omitted, uses `--search-backend` / `DDG_SEARCH_BACKEND` (default `auto`).
 
 **Region Code Examples:**
 - `us-en`: United States (English)
