@@ -1,6 +1,6 @@
 [project]
 name = "duckduckgo-mcp-server"
-version = "0.7.1"
+version = "0.8.0"
 description = "MCP Server for searching via DuckDuckGo"
 readme = "README.md"
 authors = [{ name = "Nick Clyde", email = "nick@clyde.tech" }]
