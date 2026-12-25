@@ -582,6 +582,8 @@ class DuckDuckGoSearcher:
             raise ValueError(
                 f"Unknown search backend '{effective_backend}'. Supported: {SUPPORTED_FETCH_BACKENDS}"
             )
+        if max_results <= 0:
+            return []
         try:
             # Apply rate limiting
             await self.rate_limiter.acquire()
@@ -1272,6 +1274,8 @@ class WebContentFetcher:
                 return _unknown_ref_error(url)
             url = resolved
 
+        start_index = max(0, int(start_index))
+        max_length = max(0, int(max_length))
         effective_backend = backend if backend is not None else self.default_backend
         if effective_backend not in SUPPORTED_FETCH_BACKENDS:
             return (
@@ -1332,7 +1336,7 @@ class WebContentFetcher:
 
             # Apply pagination
             text = text[start_index:start_index + max_length]
-            is_truncated = start_index + max_length < total_length
+            is_truncated = max_length > 0 and (start_index + max_length < total_length)
 
             # Add metadata
             cache_note = "hit" if cache_hit else "miss"

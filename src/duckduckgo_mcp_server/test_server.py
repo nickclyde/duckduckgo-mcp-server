@@ -2134,3 +2134,43 @@ class TestHealthEndpoint(unittest.TestCase):
         ]
 
         self.assertIn(duckduckgo_mcp_server.server.HEALTH_PATH, paths)
+
+
+class TestBoundsGuards(unittest.TestCase):
+    def test_search_non_positive_max_results_returns_empty(self):
+        searcher = DuckDuckGoSearcher()
+        ctx = DummyCtx()
+        html = (
+            '<div class="result">'
+            '<h2 class="result__title"><a href="https://example.com">T</a></h2>'
+            '<a class="result__snippet">S</a>'
+            "</div>"
+        )
+        searcher._request = AsyncMock(return_value=html)
+
+        self.assertEqual(asyncio.run(searcher.search("test", ctx, max_results=0)), [])
+        self.assertEqual(asyncio.run(searcher.search("test", ctx, max_results=-2)), [])
+        searcher._request.assert_not_called()
+
+    def test_fetch_clamps_negative_pagination_bounds(self):
+        fetcher = WebContentFetcher()
+        ctx = DummyCtx()
+        fetcher.cache.set(("http://example.com/", "httpx", "text"), "Hello world content")
+
+        neg_start = asyncio.run(
+            fetcher.fetch_and_parse(
+                "http://example.com", ctx, start_index=-10, max_length=5
+            )
+        )
+        self.assertTrue(neg_start.startswith("Hello\n"))
+        self.assertIn("Showing characters 0-5 of 19 total", neg_start)
+        self.assertIn("Use start_index=5 to see more", neg_start)
+
+        neg_len = asyncio.run(
+            fetcher.fetch_and_parse(
+                "http://example.com", ctx, start_index=0, max_length=-5
+            )
+        )
+        self.assertTrue(neg_len.startswith("\n\n---\n"))
+        self.assertIn("Showing characters 0-0 of 19 total", neg_len)
+        self.assertNotIn("Use start_index=", neg_len)
