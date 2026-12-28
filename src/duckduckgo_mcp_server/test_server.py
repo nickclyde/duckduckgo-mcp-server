@@ -1384,6 +1384,29 @@ class TestParseModes(unittest.TestCase):
         self.assertNotIn("Related junk", text)
         self.assertNotIn("Copyright", text)
 
+    def test_text_and_main_modes_separate_adjacent_blocks(self):
+        html = (
+            "<!doctype html><html><head><title>Plans</title></head><body><main>"
+            "<h1>Pricing</h1><p>Choose a plan.</p>"
+            "<table><tr><th>Plan</th><th>Users</th><th>Price</th></tr>"
+            "<tr><td>Basic</td><td>5</td><td>10</td></tr></table>"
+            "<ul><li>Email support</li><li>Daily backups</li></ul>"
+            "<p>12 Main Street<br>4000 Springfield</p>after<div>end</div>"
+            "</main></body></html>"
+        )
+        body = (
+            "Pricing Choose a plan. Plan Users Price Basic 5 10 "
+            "Email support Daily backups 12 Main Street 4000 Springfield after end"
+        )
+        self.assertEqual(_html_to_text(html, "main"), body)
+        self.assertEqual(_html_to_text(html, "text"), "Plans " + body)
+
+    def test_inline_elements_do_not_split_a_word(self):
+        html = "<body><p><b>un</b>likely, H<sub>2</sub>O, <a href='/x'>link</a>.</p></body>"
+        for mode in ("text", "main"):
+            with self.subTest(mode=mode):
+                self.assertEqual(_html_to_text(html, mode), "unlikely, H2O, link.")
+
     def test_markdown_mode_preserves_structure(self):
         md = _html_to_text(_ARTICLE_HTML, "markdown")
         self.assertIn("# Primary Title", md)

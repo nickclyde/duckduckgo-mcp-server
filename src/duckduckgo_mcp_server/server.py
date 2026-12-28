@@ -1006,6 +1006,29 @@ def _html_to_markdown(root) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+# Elements a browser shows on their own line or in their own table cell.
+_BLOCK_TAGS = [
+    "address", "article", "aside", "blockquote", "br", "caption", "dd", "details",
+    "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "legend", "li", "main", "nav",
+    "ol", "option", "p", "pre", "section", "summary", "table", "td", "th", "title",
+    "tr", "ul",
+]
+
+
+def _block_text(root) -> str:
+    """Return the text of ``root`` on one line, with a space around each block.
+
+    ``get_text()`` joins neighbouring elements as they are, so minified HTML would
+    turn the table cells ``5`` and ``10`` into ``510``. Inline elements still join
+    without a space, because ``<b>un</b>likely`` is one word.
+    """
+    for element in root.find_all(_BLOCK_TAGS):
+        element.insert_before(" ")
+        element.insert_after(" ")
+    return _collapse_whitespace(root.get_text())
+
+
 def _html_to_text(html: str, mode: str = "text") -> str:
     """Parse HTML into LLM-friendly text.
 
@@ -1019,11 +1042,11 @@ def _html_to_text(html: str, mode: str = "text") -> str:
     soup = BeautifulSoup(html, "html.parser")
     if mode == "text":
         _strip_chrome(soup, _TEXT_CHROME_TAGS)
-        return _collapse_whitespace(soup.get_text())
+        return _block_text(soup)
     _strip_chrome(soup, _MAIN_CHROME_TAGS)
     root = _select_main_root(soup)
     if mode == "main":
-        return _collapse_whitespace(root.get_text())
+        return _block_text(root)
     return _html_to_markdown(root)
 
 
