@@ -977,9 +977,12 @@ def _render_markdown(el, parts: list) -> None:
         code = el.get_text()
         if code.endswith("\n"):
             code = code[:-1]
-        parts.append("```")
+        # A Markdown example can contain fences of its own.
+        longest = max((len(m[0]) for m in re.finditer(r"`{3,}", code)), default=2)
+        fence = "`" * (longest + 1)
+        parts.append(fence)
         parts.append(code)
-        parts.append("```")
+        parts.append(fence)
         parts.append("")
     elif name in ("ul", "ol"):
         for i, li in enumerate(el.find_all("li", recursive=False), 1):
