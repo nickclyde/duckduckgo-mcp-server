@@ -1384,6 +1384,17 @@ class TestParseModes(unittest.TestCase):
         self.assertNotIn("Related junk", text)
         self.assertNotIn("Copyright", text)
 
+    def test_markdown_mode_keeps_nested_fences_in_code_examples(self):
+        for ticks in ("```", "````"):
+            with self.subTest(ticks=ticks):
+                example = f"{ticks}python\nprint(42)\n{ticks}\nMore sample text"
+                html = f"<article><pre><code>{example}\n</code></pre><p>After the example.</p></article>"
+                fence = ticks + "`"
+                self.assertEqual(
+                    _html_to_text(html, "markdown"),
+                    f"{fence}\n{example}\n{fence}\n\nAfter the example.",
+                )
+
     def test_markdown_mode_preserves_structure(self):
         md = _html_to_text(_ARTICLE_HTML, "markdown")
         self.assertIn("# Primary Title", md)
